@@ -36,37 +36,37 @@ command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-relay-plus", 
 [[check.control]]
 name = "per-socket-rate"
 breaks = "the rate bucket is kept per socket instead of per rate group and class, so parallel sockets multiply the cap"
-env = { MOUSSE_CONTROL = "per-socket-rate" }
+env = { RUSTFLAGS = '--cfg mousse_control="per-socket-rate"' }
 
 [[check.control]]
 name = "fifo-egress"
 breaks = "the relay's shared egress writes in arrival order instead of interactive before bulk"
-env = { MOUSSE_CONTROL = "fifo-egress" }
+env = { RUSTFLAGS = '--cfg mousse_control="fifo-egress"' }
 
 [[check.control]]
 name = "relay-clock-pauses-in-sleep"
 breaks = "the relay's monotonic time stops while the machine sleeps, so a lease outlives its expiry on the Plus clock after a suspend"
-env = { MOUSSE_CONTROL = "relay-clock-pauses-in-sleep" }
+env = { RUSTFLAGS = '--cfg mousse_control="relay-clock-pauses-in-sleep"' }
 
 [[check.control]]
 name = "accept-replayed-lease"
 breaks = "the block sequence check is skipped, so a settled or older block is accepted again"
-env = { MOUSSE_CONTROL = "accept-replayed-lease" }
+env = { RUSTFLAGS = '--cfg mousse_control="accept-replayed-lease"' }
 
 [[check.control]]
 name = "ignore-admission-expiry"
 breaks = "the admission token's not after is ignored: an unfunded registration stays and takes new leases"
-env = { MOUSSE_CONTROL = "ignore-admission-expiry" }
+env = { RUSTFLAGS = '--cfg mousse_control="ignore-admission-expiry"' }
 
 [[check.control]]
 name = "close-funded-at-expiry"
 breaks = "a registration closes with 4004 at its token's not after even while its handle holds a usable block"
-env = { MOUSSE_CONTROL = "close-funded-at-expiry" }
+env = { RUSTFLAGS = '--cfg mousse_control="close-funded-at-expiry"' }
 
 [[check.control]]
 name = "refuse-expired-reregister"
 breaks = "a REGISTER with an expired but otherwise valid token is refused even while the handle holds a usable block"
-env = { MOUSSE_CONTROL = "refuse-expired-reregister" }
+env = { RUSTFLAGS = '--cfg mousse_control="refuse-expired-reregister"' }
 
 [[check]]
 id = "phase4.relay-move-clock"
@@ -92,7 +92,7 @@ command = ["cargo", "test", "-p", "mousse-net-core", "--no-fail-fast", "--lib", 
 [[check.control]]
 name = "expiry-on-relay-wall-clock"
 breaks = "lease windows are judged on the relay's own wall clock instead of its Plus clock"
-env = { MOUSSE_CONTROL = "expiry-on-relay-wall-clock" }
+env = { RUSTFLAGS = '--cfg mousse_control="expiry-on-relay-wall-clock"' }
 
 [[check.control]]
 name = "fund-before-forward-limit"
@@ -125,37 +125,37 @@ command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-helper", "--n
 [[check.control]]
 name = "accept-any-signer"
 breaks = "a removal signed by a device without an owner grant is applied"
-env = { MOUSSE_CONTROL = "accept-any-signer" }
+env = { RUSTFLAGS = '--cfg mousse_control="accept-any-signer"' }
 
 [[check.control]]
 name = "ignore-owner"
 breaks = "a grant another owner authorized is removed"
-env = { MOUSSE_CONTROL = "ignore-owner" }
+env = { RUSTFLAGS = '--cfg mousse_control="ignore-owner"' }
 
 [[check.control]]
 name = "ignore-grant-id"
 breaks = "a removal for an older grant id removes the newer pairing"
-env = { MOUSSE_CONTROL = "ignore-grant-id" }
+env = { RUSTFLAGS = '--cfg mousse_control="ignore-grant-id"' }
 
 [[check.control]]
 name = "auto-send-unknown"
 breaks = "a grant the host lists after the user acted is removed without asking again"
-env = { MOUSSE_CONTROL = "auto-send-unknown" }
+env = { RUSTFLAGS = '--cfg mousse_control="auto-send-unknown"' }
 
 [[check.control]]
 name = "no-tag-quota"
 breaks = "the Plus test stand-in keeps no per-pairing inbox quota, so one device fills the inbox and blocks the removals"
-env = { MOUSSE_CONTROL = "no-tag-quota" }
+env = { RUSTFLAGS = '--cfg mousse_control="no-tag-quota"' }
 
 [[check.control]]
 name = "resend-refused"
 breaks = "a resend after a lost answer is refused instead of getting its journaled result"
-env = { MOUSSE_CONTROL = "resend-refused" }
+env = { RUSTFLAGS = '--cfg mousse_control="resend-refused"' }
 
 [[check.control]]
 name = "removal-unsigned"
 breaks = "the removal record's signature is not checked"
-env = { MOUSSE_CONTROL = "removal-unsigned" }
+env = { RUSTFLAGS = '--cfg mousse_control="removal-unsigned"' }
 
 [[check]]
 id = "phase4.helper-plus"
@@ -177,27 +177,27 @@ command = ["cargo", "test", "-p", "mousse-helper", "--no-fail-fast", "plus"]
 [[check.control]]
 name = "no-prefetch"
 breaks = "the next block is asked for only when the current one is gone"
-env = { MOUSSE_CONTROL = "no-prefetch" }
+env = { RUSTFLAGS = '--cfg mousse_control="no-prefetch"' }
 
 [[check.control]]
 name = "new-request-id-on-retry"
 breaks = "a retried lease request gets a new request id, so a lost answer reserves a second block"
-env = { MOUSSE_CONTROL = "new-request-id-on-retry" }
+env = { RUSTFLAGS = '--cfg mousse_control="new-request-id-on-retry"' }
 
 [[check.control]]
 name = "promotion-waits-for-release"
 breaks = "a backup that takes over from a dropped primary stays on one block per class until the old primary's blocks are released"
-env = { MOUSSE_CONTROL = "promotion-waits-for-release" }
+env = { RUSTFLAGS = '--cfg mousse_control="promotion-waits-for-release"' }
 
 [[check.control]]
 name = "hosted-state-outlives-link"
 breaks = "a computer linked again reuses the old endpoint's handle and token, so Plus funds nothing"
-env = { MOUSSE_CONTROL = "hosted-state-outlives-link" }
+env = { RUSTFLAGS = '--cfg mousse_control="hosted-state-outlives-link"' }
 
 [[check.control]]
 name = "pause-all-classes"
 breaks = "a failed bulk refill pauses interactive too"
-env = { MOUSSE_CONTROL = "pause-all-classes" }
+env = { RUSTFLAGS = '--cfg mousse_control="pause-all-classes"' }
 
 [[check]]
 id = "phase4.plus-unlink"
@@ -214,7 +214,7 @@ command = ["cargo", "test", "-p", "mousse-plus-client", "--features", "standin",
 [[check.control]]
 name = "unlink-refused-keeps-link"
 breaks = "a device unlinked on the website can never sign out: the refused unlink keeps the local link"
-env = { MOUSSE_CONTROL = "unlink-refused-keeps-link" }
+env = { RUSTFLAGS = '--cfg mousse_control="unlink-refused-keeps-link"' }
 
 [[check]]
 id = "phase4.directory"
@@ -236,19 +236,19 @@ command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-helper", "--n
 [[check.control]]
 name = "keep-removed-slot"
 breaks = "a removed pairing's directory slot is not deleted"
-env = { MOUSSE_CONTROL = "keep-removed-slot" }
+env = { RUSTFLAGS = '--cfg mousse_control="keep-removed-slot"' }
 
 [[check.control]]
 name = "unpinned-manifest"
 breaks = "a slot's manifest counts without the pinned host's signature"
-env = { MOUSSE_CONTROL = "unpinned-manifest" }
+env = { RUSTFLAGS = '--cfg mousse_control="unpinned-manifest"' }
 
 [[check.control]]
 name = "mailbox-outlives-link"
 breaks = "a computer linked again keeps the old endpoint's inbox, token set and slots, so its inbox is never made"
-env = { MOUSSE_CONTROL = "mailbox-outlives-link" }
+env = { RUSTFLAGS = '--cfg mousse_control="mailbox-outlives-link"' }
 
 [[check.control]]
 name = "trust-from-plus"
 breaks = "mail is acted on without opening it with a pairing's mail key"
-env = { MOUSSE_CONTROL = "trust-from-plus" }
+env = { RUSTFLAGS = '--cfg mousse_control="trust-from-plus"' }

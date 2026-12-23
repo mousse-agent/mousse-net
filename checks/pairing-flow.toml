@@ -20,9 +20,9 @@ local = [
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_invite_way", "--no-fail-fast"] },
 ]
 control = [
-  { name = "selector-adds-address", breaks = "a route outside the inventory is put in the ticket", env = { MOUSSE_CONTROL = "selector-adds-address" } },
-  { name = "relay-reservation-overbooks", breaks = "a new invitation takes a slot in use", env = { MOUSSE_CONTROL = "relay-reservation-overbooks" } },
-  { name = "invite-all-ways", breaks = "a selected ticket carries another way's hint", env = { MOUSSE_CONTROL = "invite-all-ways" } },
+  { name = "selector-adds-address", breaks = "a route outside the inventory is put in the ticket", env = { RUSTFLAGS = '--cfg mousse_control="selector-adds-address"' } },
+  { name = "relay-reservation-overbooks", breaks = "a new invitation takes a slot in use", env = { RUSTFLAGS = '--cfg mousse_control="relay-reservation-overbooks"' } },
+  { name = "invite-all-ways", breaks = "a selected ticket carries another way's hint", env = { RUSTFLAGS = '--cfg mousse_control="invite-all-ways"' } },
 ]
 
 [[check]]
@@ -37,8 +37,8 @@ local = [
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_join_check", "--no-fail-fast"] },
 ]
 control = [
-  { name = "check-dials-destination", breaks = "inspection makes network traffic", env = { MOUSSE_CONTROL = "check-dials-destination" } },
-  { name = "check-auto-approves-public", breaks = "a public hint is reported automatic", env = { MOUSSE_CONTROL = "check-auto-approves-public" } },
+  { name = "check-dials-destination", breaks = "inspection makes network traffic", env = { RUSTFLAGS = '--cfg mousse_control="check-dials-destination"' } },
+  { name = "check-auto-approves-public", breaks = "a public hint is reported automatic", env = { RUSTFLAGS = '--cfg mousse_control="check-auto-approves-public"' } },
 ]
 
 [[check]]
@@ -53,8 +53,8 @@ local = [
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_confirmed_link", "--no-fail-fast"] },
 ]
 control = [
-  { name = "confirmed-link-any-id", breaks = "a link confirmed with another device's id pairs", env = { MOUSSE_CONTROL = "confirmed-link-any-id" } },
-  { name = "link-accepts-kind1", breaks = "a pasted in-person ticket is taken as scanned", env = { MOUSSE_CONTROL = "link-accepts-kind1" } },
+  { name = "confirmed-link-any-id", breaks = "a link confirmed with another device's id pairs", env = { RUSTFLAGS = '--cfg mousse_control="confirmed-link-any-id"' } },
+  { name = "link-accepts-kind1", breaks = "a pasted in-person ticket is taken as scanned", env = { RUSTFLAGS = '--cfg mousse_control="link-accepts-kind1"' } },
 ]
 
 [[check]]
@@ -69,10 +69,10 @@ local = [
   { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_join_probe", "--no-fail-fast"] },
 ]
 control = [
-  { name = "probe-accepts-outer-tls", breaks = "success without the inner identity", env = { MOUSSE_CONTROL = "probe-accepts-outer-tls" } },
-  { name = "probe-sends-join-proof", breaks = "the probe advances the invitation", env = { MOUSSE_CONTROL = "probe-sends-join-proof" } },
-  { name = "probe-dials-unapproved", breaks = "an unapproved destination is dialled", env = { MOUSSE_CONTROL = "probe-dials-unapproved" } },
-  { name = "probe-opens-relay-circuit", breaks = "a relay hint is probed", env = { MOUSSE_CONTROL = "probe-opens-relay-circuit" } },
-  { name = "probe-restarts-deadline", breaks = "each candidate gets a new deadline", env = { MOUSSE_CONTROL = "probe-restarts-deadline" } },
-  { name = "probe-cancel-keeps-slot", breaks = "a cancelled probe keeps its slot", env = { MOUSSE_CONTROL = "probe-cancel-keeps-slot" } },
+  { name = "probe-accepts-outer-tls", breaks = "success without the inner identity", env = { RUSTFLAGS = '--cfg mousse_control="probe-accepts-outer-tls"' } },
+  { name = "probe-sends-join-proof", breaks = "the probe advances the invitation", env = { RUSTFLAGS = '--cfg mousse_control="probe-sends-join-proof"' } },
+  { name = "probe-dials-unapproved", breaks = "an unapproved destination is dialled", env = { RUSTFLAGS = '--cfg mousse_control="probe-dials-unapproved"' } },
+  { name = "probe-opens-relay-circuit", breaks = "a relay hint is probed", env = { RUSTFLAGS = '--cfg mousse_control="probe-opens-relay-circuit"' } },
+  { name = "probe-restarts-deadline", breaks = "each candidate gets a new deadline", env = { RUSTFLAGS = '--cfg mousse_control="probe-restarts-deadline"' } },
+  { name = "probe-cancel-keeps-slot", breaks = "a cancelled probe keeps its slot", env = { RUSTFLAGS = '--cfg mousse_control="probe-cancel-keeps-slot"' } },
 ]

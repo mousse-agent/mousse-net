@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{command_profile, Check, Control, Judge, LocalRun};
+use crate::manifest::{Check, Control, Judge, LocalRun};
 
 /// What a process did.
 #[derive(Clone, Debug, Default)]
@@ -431,82 +431,44 @@ pub fn command_for(
     (cmd, env)
 }
 
-/// The environment variable that builds this repository's crates with a
-/// must-fail control (`crates/control_build.rs`).
-pub const CONTROL_ENV: &str = "MOUSSE_CONTROL";
+/// Builds our crates with a must-fail control (`crates/control_build.rs`).
+const CONTROL_ENV: &str = "MOUSSE_CONTROL";
 
-/// What a control adds to the environment. A manifest may still name a
-/// must-fail control the older way, `RUSTFLAGS = '--cfg
-/// mousse_control="<name>"'`; it becomes `MOUSSE_CONTROL = "<name>"`, the
-/// same build without compiling every outside library again.
+/// What a control adds to the environment. `RUSTFLAGS = '--cfg
+/// mousse_control="<name>"'` becomes `MOUSSE_CONTROL`: the same build,
+/// without compiling every outside library again.
 pub fn control_env(control: &Control) -> BTreeMap<String, String> {
     let mut env = control.env.clone();
-    let name = env.get("RUSTFLAGS").and_then(|f| control_in_flags(f));
-    if let (Some(name), false) = (name, env.contains_key(CONTROL_ENV)) {
+    let name = env
+        .get("RUSTFLAGS")
+        .and_then(|f| f.strip_prefix("--cfg mousse_control=\"")?.strip_suffix('"'))
+        .filter(|name| !name.contains('"'))
+        .map(str::to_owned);
+    if let Some(name) = name {
         env.remove("RUSTFLAGS");
         env.insert(CONTROL_ENV.into(), name);
     }
     env
 }
 
-/// The name in `--cfg mousse_control="<name>"`, if `flags` is only that.
-fn control_in_flags(flags: &str) -> Option<String> {
-    let name = flags
-        .trim()
-        .strip_prefix("--cfg")?
-        .trim_start()
-        .strip_prefix("mousse_control=\"")?
-        .strip_suffix('"')?;
-    (!name.contains(['"', ' '])).then(|| name.to_owned())
-}
-
-/// `cmd`, a `cargo test`, as a command that only builds and says whether it
-/// had to. `None` for any other command.
-fn rebuild_command(cmd: &[String]) -> Option<Vec<String>> {
-    command_profile(cmd)?;
-    let at = cmd.iter().position(|a| a == "test" || a == "t")?;
-    let mut again = cmd[..=at].to_vec();
-    again.extend(["--no-run".into(), "--message-format=json".into()]);
-    again.extend(cmd[at + 1..].iter().cloned());
-    Some(again)
-}
-
-/// After a control's `cargo test`: why its result cannot count, if another
-/// build used the build folder during the run.
-///
-/// Every control builds to the same file names, and cargo lets other builds
-/// in while tests run, so a later test program of this run may have been
-/// another control's. Then this build is no longer the one in the folder,
-/// and cargo has something to compile.
+/// Whether another build may have replaced this control's test programs
+/// while they ran: every control builds to the same files, and cargo then
+/// has something to compile again.
 pub fn replaced_during_run(
     cmd: &[String],
     env: &BTreeMap<String, String>,
     cwd: Option<&str>,
     vars: &Vars<'_>,
     timeout: Duration,
-) -> Option<String> {
-    if !env.contains_key(CONTROL_ENV) {
-        return None;
+) -> bool {
+    if !env.contains_key(CONTROL_ENV) || !cmd.starts_with(&["cargo".into(), "test".into()]) {
+        return false;
     }
-    let again = rebuild_command(cmd)?;
-    let log = vars.out.join("build-check.log");
+    let mut again = cmd.to_vec();
+    again.insert(2, "--no-run".into());
+    let log = vars.out.join("rebuild.log");
     let out = execute(&again, env, cwd, vars, timeout, &log);
-    if out.exit != Some(0) {
-        return Some("could not check that the build is still this run's".into());
-    }
-    let built = compiled_again(&out.text)?;
-    Some(format!(
-        "{built} is not this run's build any more: the sources changed or another build used the build folder during the run"
-    ))
-}
-
-/// The first artifact cargo's JSON messages say it compiled.
-fn compiled_again(messages: &str) -> Option<String> {
-    messages
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|m| m["reason"] == "compiler-artifact" && m["fresh"] == false)
-        .map(|m| m["target"]["name"].as_str().unwrap_or("a crate").to_owned())
+    out.exit != Some(0) || out.text.contains(" Compiling ")
 }
 
 /// Run a command with a timeout, capturing output into `log`.
@@ -691,60 +653,18 @@ min_tests = 3
         }
     }
 
-    fn control(env: &str) -> Control {
-        let text = format!("name = \"x\"\nbreaks = \"b\"\nenv = {{ {env} }}");
-        toml::from_str(&text).unwrap()
-    }
-
     #[test]
     fn a_control_in_rustflags_becomes_the_control_variable() {
-        let env = |text: &str| -> Vec<(String, String)> {
-            control_env(&control(text)).into_iter().collect()
+        let env = |flags: &str| {
+            let text = format!("name = \"x\"\nbreaks = \"b\"\nenv = {{ RUSTFLAGS = '{flags}' }}");
+            let (key, value) = control_env(&toml::from_str(&text).unwrap())
+                .pop_first()
+                .unwrap();
+            format!("{key} {value}")
         };
-        let one = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
-        assert_eq!(
-            env(r#"RUSTFLAGS = '--cfg mousse_control="break-authz"'"#),
-            one("MOUSSE_CONTROL", "break-authz")
-        );
-        assert_eq!(
-            env(r#"MOUSSE_CONTROL = "break-authz""#),
-            one("MOUSSE_CONTROL", "break-authz")
-        );
-        // Anything else in the flags stays as it is.
-        for flags in [
-            r#"--cfg mousse_control="a" -C opt-level=1"#,
-            r#"--cfg mousse_control="a" --cfg mousse_control="b""#,
-            "-C opt-level=1",
-        ] {
-            assert_eq!(
-                env(&format!("RUSTFLAGS = '{flags}'")),
-                one("RUSTFLAGS", flags)
-            );
-        }
-    }
-
-    #[test]
-    fn a_rebuild_after_the_run_is_noticed() {
-        let cmd = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
-        assert_eq!(
-            rebuild_command(&cmd("cargo test -p x -- --nocapture")),
-            Some(cmd(
-                "cargo test --no-run --message-format=json -p x -- --nocapture"
-            ))
-        );
-        assert_eq!(rebuild_command(&cmd("node test")), None);
-        assert_eq!(rebuild_command(&cmd("cargo run -p x")), None);
-        let artifact = |name: &str, fresh: bool| {
-            format!(
-                r#"{{"reason":"compiler-artifact","target":{{"name":"{name}"}},"fresh":{fresh}}}"#
-            )
-        };
-        let kept = format!("{}\nFinished\n", artifact("a", true));
-        assert_eq!(compiled_again(&kept), None);
-        assert_eq!(
-            compiled_again(&format!("{kept}{}", artifact("b", false))),
-            Some("b".into())
-        );
+        assert_eq!(env(r#"--cfg mousse_control="a""#), "MOUSSE_CONTROL a");
+        let more = r#"--cfg mousse_control="a" --cfg y="b""#;
+        assert_eq!(env(more), format!("RUSTFLAGS {more}"));
     }
 
     #[test]

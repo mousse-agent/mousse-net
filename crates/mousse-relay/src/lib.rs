@@ -9,49 +9,8 @@
 //! ceiling, and the state directory.
 #![forbid(unsafe_code)]
 
-// Refuses a must-fail control given to this crate alone, which `build.rs`
-// does not see (`cargo rustc -- --cfg`).
+// Refuses must-fail controls that `build.rs` did not set.
 include!(concat!(env!("OUT_DIR"), "/control_guard.rs"));
-
-// Must-fail controls plant a bug for tests and never compile into a release
-// build (spec/vectors/README.md, "Must-fail controls").
-#[cfg(all(
-    any(
-        mousse_control = "relay-persist-allow-set",
-        mousse_control = "marker-in-splice",
-        mousse_control = "marker-in-relay-memory",
-        mousse_control = "fifo-egress",
-        mousse_control = "relay-clock-pauses-in-sleep",
-        mousse_control = "relay-dumpable",
-        mousse_control = "relay-selects-v2-unoffered"
-    ),
-    not(debug_assertions)
-))]
-compile_error!("mousse_control plants a bug for tests; it is not allowed in release builds");
-
-#[cfg(any(
-    mousse_control = "relay-persist-allow-set",
-    mousse_control = "marker-in-splice",
-    mousse_control = "marker-in-relay-memory",
-    mousse_control = "fifo-egress",
-    mousse_control = "relay-clock-pauses-in-sleep",
-    mousse_control = "relay-dumpable",
-    mousse_control = "relay-selects-v2-unoffered"
-))]
-const _: () = {
-    let profile = env!("MOUSSE_BUILD_PROFILE").as_bytes();
-    let release = b"release";
-    let mut same = profile.len() == release.len();
-    let mut i = 0;
-    while same && i < profile.len() {
-        same = profile[i] == release[i];
-        i += 1;
-    }
-    assert!(
-        !same,
-        "mousse_control plants a bug for tests; it is not allowed in release builds"
-    );
-};
 
 pub mod client;
 mod control;

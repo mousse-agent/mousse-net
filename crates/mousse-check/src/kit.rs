@@ -371,13 +371,12 @@ impl Kit {
                     }
                     Some(k) => judge_control(c.judge, c, k.expect_reason.as_deref(), &output),
                 };
-                if k.is_some() && judged.verdict == RunVerdict::FailedAsRequired {
-                    if let Some(why) =
-                        replaced_during_run(&cmd, &env, local.cwd.as_deref(), &vars, timeout)
-                    {
-                        judged.verdict = RunVerdict::NoFailLine;
-                        judged.summary = why;
-                    }
+                if k.is_some()
+                    && judged.verdict == RunVerdict::FailedAsRequired
+                    && replaced_during_run(&cmd, &env, local.cwd.as_deref(), &vars, timeout)
+                {
+                    judged.verdict = RunVerdict::NoFailLine;
+                    judged.summary = "the build changed during the run".into();
                 }
                 let ok = matches!(
                     judged.verdict,

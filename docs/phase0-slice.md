@@ -191,7 +191,7 @@ MOUSSE_CONTROL=skip-pin-check cargo test -p mousse-helper --features test-in-per
 | `shared-endpoint-state` | every endpoint on the machine uses one key and one grant table | 3 or more (5 in the last run: endpoints of tests running at the same time collide) |
 | `allow-break-env` | lets `serve` read `MOUSSE_HELPER_BREAK` (cross-machine control) | none on its own |
 
-Control builds can share the build folder, one after another. Give builds that run at the same time a `CARGO_TARGET_DIR` each.
+Give builds that run at the same time a `CARGO_TARGET_DIR` each.
 
 ## Across machines: the PC dials the Mac over the LAN
 
