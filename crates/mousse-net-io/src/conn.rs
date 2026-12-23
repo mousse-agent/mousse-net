@@ -1129,13 +1129,12 @@ impl Connection {
         self.peer_handshake.role().clone()
     }
 
-    /// Whether the host's grant permits this caller to request Direct QUIC.
-    /// `None` means the host supplied no role.
+    /// Whether this caller may ask the host for Direct QUIC: with any role
+    /// the host named. The host decides by the grant's ways, not its role
+    /// ([`crate::host::punch_allowed`]), and refuses the stream without
+    /// `quic` among them. `None` means the host supplied no role.
     pub fn can_punch(&self) -> Option<bool> {
-        self.peer_handshake
-            .role()
-            .as_ref()
-            .map(|role| role.as_str() == GrantRole::OWNER)
+        self.peer_handshake.role().as_ref().map(|_| true)
     }
 
     /// The newest minor version the peer's first `HELLO` named, once it
