@@ -570,8 +570,13 @@ pub(super) enum Tried {
 }
 
 /// The relayed path `relay` to `pin`, while it is the one carrying the
-/// host: no direct path to it is up.
-fn relayed(shared: &Shared, pin: &IdentityPublicKey, relay: u64) -> Option<Arc<Connection>> {
+/// host: no direct path to it is up. And whether it joined there with the
+/// invitation ([`super::ConnEntry::joined`]).
+fn relayed(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    relay: u64,
+) -> Option<(Arc<Connection>, bool)> {
     let core = super::lock(&shared.core);
     let direct = core
         .conns
@@ -580,7 +585,7 @@ fn relayed(shared: &Shared, pin: &IdentityPublicKey, relay: u64) -> Option<Arc<C
     if direct {
         return None;
     }
-    core.conns.get(&relay).map(|e| e.conn.clone())
+    core.conns.get(&relay).map(|e| (e.conn.clone(), e.joined))
 }
 
 /// Why a punch found no QUIC path, as `path.direct` names it: `off` (off
@@ -673,15 +678,22 @@ pub(super) async fn attempt(
     let Some(_turn) = shared.caller.try_path_turn(&pin) else {
         return Tried::Later;
     };
-    // On the relay, its own session carries the punch. On a cheaper path (a
-    // tunnel, say) a relay leg is opened only to set the punch up, and closed
-    // once it ends: it is never published, so nothing else rides it.
-    let (relayed, setup_leg) = if on == Way::Relay {
+    // On the relay, its own session carries the punch, unless it joined
+    // with the invitation, as the first one after pairing does: a relay
+    // tells such a circuit no public address. Then, and on a cheaper path
+    // (a tunnel, say), a relay leg is opened only to set the punch up, and
+    // closed once it ends: it is never published, so nothing else rides it.
+    let own = if on == Way::Relay {
         match self::relayed(shared, &pin, from) {
-            Some(conn) => (conn, None),
+            Some(own) => Some(own),
             None => return Tried::Later,
         }
-    } else if super::relay::candidates(shared, &pin).is_empty() {
+    } else {
+        None
+    };
+    let (relayed, _setup_leg) = if let Some((conn, false)) = own {
+        (conn, None)
+    } else if own.is_none() && super::relay::candidates(shared, &pin).is_empty() {
         applog::line(format!(
             "skipping direct QUIC to {}: needs_relay (no approved relay route)",
             short_id(&pin)
@@ -713,12 +725,17 @@ pub(super) async fn attempt(
                     "no relay leg to set up direct QUIC to {}: {e}",
                     short_id(&pin)
                 ));
-                return Tried::Failed;
+                // The joined session still finds addresses on the same
+                // network.
+                match own {
+                    Some((conn, _)) => (conn, None),
+                    None => return Tried::Failed,
+                }
             }
         }
     };
     let from_up = |shared: &Shared| {
-        if setup_leg.is_some() {
+        if on != Way::Relay {
             super::lock(&shared.core)
                 .conns
                 .get(&from)
@@ -839,7 +856,7 @@ pub(super) async fn attempt(
     // path still goes through the relay's companion.
     if cfg!(mousse_control = "punch-bulk-stays-on-relay") {
         if let Some(route) = relayed_route(shared, from) {
-            shared.set_via(no, route);
+            shared.set_via(no, route, false);
         }
     }
     // Must-fail control (`punch-switch-before-reopen`): the QUIC path is

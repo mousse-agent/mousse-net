@@ -14,6 +14,8 @@ mod relay_fixture;
 use std::time::{Duration, Instant};
 
 use common::*;
+use mousse_net_core::pairing::Ticket;
+use mousse_net_core::relay_endpoint::RelayRoute;
 use relay_fixture::TestRelay as Relay;
 use serde_json::{json, Value};
 
@@ -216,6 +218,57 @@ fn setup_full(
         _b_end: b_end,
         a,
         b,
+    }
+}
+
+/// The first session after pairing over a relay goes direct by itself. It
+/// joined the relay with the invitation, and a relay tells such a circuit no
+/// public address, so the punch is set up on a leg of its own and both sides
+/// learn theirs. (Loopback stands in for the LAN and would do without, so
+/// the logs show it.)
+#[test]
+fn the_first_session_after_pairing_over_a_relay_goes_direct() {
+    let relay = Relay::start_udp();
+    let a_end = Endpoint::init("qja");
+    let b_end = Endpoint::init("qjb");
+    let mut a = a_end.app("hostA", &FAST);
+    a.hello();
+    let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
+    assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
+    let mut b = b_end.app("peerB", &FAST);
+    b.hello();
+    let invite = a.call("invite.create", json!({"way": "relay"}));
+    let mut ticket = Ticket::from_fragment(invite["uri"].as_str().unwrap()).unwrap();
+    ticket
+        .routes
+        .retain(|r| RelayRoute::parse_hint(r).is_some());
+    let join = b.start(
+        "join",
+        json!({"ticket": ticket.to_fragment(), "pinned": true, "approved": [relay.destination()]}),
+    );
+    let approval = a.event("approval", |m| m["identity"] == b.identity.as_str());
+    a.call(
+        "approval.answer",
+        json!({"request": approval["request"], "yes": true}),
+    );
+    let join = b.reply(join);
+    assert!(join.get("error").is_none(), "join: {join}");
+    let first = join["conn"].as_u64().unwrap();
+    set_ways(&mut a, &b.identity.clone(), &["quic", "relay"]);
+    b.call(
+        "peer.addresses.set",
+        json!({"identity": a.identity, "routes": ["quic"]}),
+    );
+    // The same session moves: it was not dropped and dialled again.
+    let reopen = b.event("path.reopen", |m| m["from"] == first);
+    let up = b.event("conn.up", |m| m["conn"] == reopen["conn"]);
+    assert_eq!(up["route"]["kind"], "quic", "{up}");
+    for app in [&a, &b] {
+        wait_until("a punch with this side's public address", || {
+            log_of(app)
+                .lines()
+                .any(|l| l.contains(": won;") && l.contains("observed yes"))
+        });
     }
 }
 
