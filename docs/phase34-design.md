@@ -1402,6 +1402,10 @@ the agreed minor allows it.
 
 - **`mousse-manifest`** (host opens it): the current signed manifest,
   again on every change.
+- **Over the host's own connection.** A device that was let in on a
+  connection the host dialled may never have dialled the host. The host
+  sends its manifest there too, under its live grant for the device, and
+  the device then sends `mousse-keys` on that connection (wire.md 9.5).
 - The **directory slot** holds `{1: random nonce (24), 2: AEAD(manifest
   envelope ‖ inbox id)}`, so a caller offline through a rotation finds the
   new route and the host's inbox. One slot per pairing means a removal

@@ -286,6 +286,8 @@ struct ConnEntry {
     caller_opened: bool,
     /// The app completed its reverse session hello on this inbound path.
     callback_ready: bool,
+    /// Inbound: the manifest the caller, as a host, last sent on it.
+    offer: Option<Vec<u8>>,
     /// Outbound through a relay: the route, for its bulk companion.
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
     /// Outbound through a relay: the address that won the race and when it
@@ -1069,6 +1071,7 @@ impl Shared {
                 reopen,
                 caller_opened: false,
                 callback_ready: false,
+                offer: None,
                 via: path.via,
                 reached: path.reached,
                 class: fields
@@ -1121,7 +1124,12 @@ impl Shared {
             }
             if !inbound {
                 let shared = self.clone();
-                tokio::spawn(async move { relay::ensure_keys(&shared, &conn).await });
+                tokio::spawn(async move {
+                    relay::ensure_keys(&shared, &conn, false).await;
+                    // What this computer offers the host it called, if it
+                    // holds a grant for it.
+                    relay::send_manifest(&shared, no, conn, false);
+                });
                 self.keep.kick(paths::Kick::PathUp(identity));
             }
             no
@@ -2221,7 +2229,7 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
                         .is_some_and(|e| !std::mem::replace(&mut e.caller_opened, true))
                 };
                 if first {
-                    relay::send_manifest(&shared, no, conn.clone());
+                    relay::send_manifest(&shared, no, conn.clone(), true);
                 }
             }
             if stream.label().starts_with(ENGINE_PREFIX) {
@@ -2230,8 +2238,12 @@ async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound:
                     relay::MANIFEST_LABEL if !inbound => {
                         tokio::spawn(relay::read_manifest(shared.clone(), *conn.peer(), stream));
                     }
-                    relay::KEYS_LABEL if inbound => {
-                        tokio::spawn(relay::serve_keys(shared.clone(), conn.clone(), stream));
+                    relay::MANIFEST_LABEL => {
+                        tokio::spawn(relay::read_offer(shared.clone(), no, stream));
+                    }
+                    relay::KEYS_LABEL => {
+                        let (shared, conn) = (shared.clone(), conn.clone());
+                        tokio::spawn(relay::serve_keys(shared, conn, inbound, stream));
                     }
                     // Direct QUIC (Phase 7): the puncher answers or refuses
                     // it, and a refusal is logged with its reason.

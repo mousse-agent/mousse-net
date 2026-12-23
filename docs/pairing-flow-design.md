@@ -520,7 +520,10 @@ already}`
 
 After Allow the new direction uses the existing connection on minor 3. A
 computer that was granted access and has no route of its own to dial reads
-"available when the other computer connects".
+"available when the other computer connects". If the computer that granted
+access has a relay, the granted one gets its manifest and its relay keys on
+the existing connection (wire.md 9.5), and can call it through that relay
+once its owner allows the relay's destination.
 
 ## 8. Access level: the grant's role
 

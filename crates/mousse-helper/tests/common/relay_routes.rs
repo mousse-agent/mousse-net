@@ -43,7 +43,7 @@ fn pair_relayed(host: &mut App, peer: &mut App) {
 }
 
 /// The relay status `grants.list` shows for `identity` on `host`.
-fn relay_status(host: &mut App, identity: &str) -> Value {
+pub fn relay_status(host: &mut App, identity: &str) -> Value {
     let list = host.call("grants.list", json!({}));
     list["grants"]
         .as_array()
@@ -88,7 +88,7 @@ fn restart(app: &mut App, end: &Endpoint, name: &str, env: &[(&str, &str)]) {
 }
 
 /// Wait for the relay to show `app`'s registration again.
-fn wait_registered(app: &mut App) {
+pub fn wait_registered(app: &mut App) {
     let start = Instant::now();
     loop {
         let list = app.call("relay.list", json!({}));
@@ -121,7 +121,7 @@ pub fn dial_up(from: &mut App, to: &str) -> Value {
 
 /// Send `bytes` from `from` on a new stream of `class` and read them on
 /// `to`: the inbound connection on `to` that carried it.
-fn carry(from: &mut App, conn: u64, to: &mut App, class: &str, bytes: &[u8]) -> u64 {
+pub fn carry(from: &mut App, conn: u64, to: &mut App, class: &str, bytes: &[u8]) -> u64 {
     let before = to.events("stream.incoming").len();
     let handle = from.open(conn, "mousse.rpc", class);
     from.send(handle, bytes, true);
@@ -357,7 +357,7 @@ pub fn removing_a_relay_ends_the_sessions_through_it() {
 
 /// A ticket with only its relay hints: the joiner can reach the host only
 /// through the relay.
-fn relay_only(uri: &str) -> String {
+pub fn relay_only(uri: &str) -> String {
     let fragment = uri.rsplit('#').next().unwrap();
     let mut ticket = Ticket::from_fragment(fragment).unwrap();
     ticket
@@ -368,7 +368,7 @@ fn relay_only(uri: &str) -> String {
 }
 
 /// Join `joiner` with `ticket` through the relay `dest`, A approving.
-fn join_through(
+pub fn join_through(
     a: &mut App,
     joiner: &mut App,
     ticket: &str,
