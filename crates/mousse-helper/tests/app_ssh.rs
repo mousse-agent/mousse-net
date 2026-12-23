@@ -276,6 +276,15 @@ fn host_for(caller: &mut App, tag: &str) -> (Endpoint, App, u64) {
     (end, host, joined.a_conn)
 }
 
+/// The failed dials to `identity` keep connected reported so far.
+fn dial_failures(st: &St, identity: &str) -> Vec<Value> {
+    st.messages
+        .iter()
+        .filter(|m| m["ev"] == "dial.failed" && m["identity"] == identity)
+        .cloned()
+        .collect()
+}
+
 /// `test.ssh_dial`: open a path to `identity` over the SSH route alone.
 fn ssh_dial(app: &mut App, route: &str, selector: &str, identity: &str) -> Value {
     app.request(
@@ -1167,7 +1176,8 @@ fn the_ssh_tier_dials_an_owner_ssh_address() {
     let fx = Fx::new("tier");
     let r = fx.remote("b", RemoteOpts::default());
     fx.hosts(&[("box", r.port())]);
-    let (_a_end, mut a) = fx.caller("tiera", &[]);
+    // No keeper retry falls between the steps below.
+    let (_a_end, mut a) = fx.caller("tiera", &[("KEEP_RETRY_FIRST_MS", "10000")]);
     let (b_end, b, _) = host_for(&mut a, "tierb");
     r.publish(&[(SEL, &b_end.dir, true)]);
     let route = resolve(&mut a, "box");
@@ -1175,10 +1185,18 @@ fn the_ssh_tier_dials_an_owner_ssh_address() {
     // B is known by its SSH address alone.
     let identity = b.identity.clone();
     a.call("peer.forget", json!({"identity": identity}));
+    let before = a.wait("the failures so far", WAIT, |st| {
+        Some(dial_failures(st, &identity).len())
+    });
     a.call(
         "peer.add",
         json!({"identity": identity, "name": "hostB", "routes": []}),
     );
+    // The dial `peer.add` starts has no route. A `dial` asked for while it
+    // is out gets its failure, whatever address was set since.
+    a.wait("the dial peer.add starts", WAIT, |st| {
+        dial_failures(st, &identity).get(before).cloned()
+    });
     let bash = a.request(
         "peer.addresses.set",
         json!({"identity": identity, "routes": [{"route_id": route, "selector": SEL, "shell": "bash"}]}),
@@ -1228,14 +1246,9 @@ fn an_ssh_failure_only_the_owner_can_fix_is_not_retried() {
     let route = resolve(&mut a, "box");
     let identity = b.identity.clone();
     a.call("peer.forget", json!({"identity": identity}));
-    let failures = |st: &St| -> Vec<Value> {
-        st.messages
-            .iter()
-            .filter(|m| m["ev"] == "dial.failed" && m["identity"] == identity.as_str())
-            .cloned()
-            .collect()
-    };
-    let before = a.wait("the failures so far", WAIT, |st| Some(failures(st).len()));
+    let before = a.wait("the failures so far", WAIT, |st| {
+        Some(dial_failures(st, &identity).len())
+    });
     a.call(
         "peer.add",
         json!({"identity": identity, "name": "hostB", "routes": []}),
@@ -1245,7 +1258,7 @@ fn an_ssh_failure_only_the_owner_can_fix_is_not_retried() {
     // followed by the dial `peer.addresses.set` asks for: two logins for
     // one change, not a retry.
     let no_route = a.wait("the dial peer.add starts", WAIT, |st| {
-        failures(st).get(before).cloned()
+        dial_failures(st, &identity).get(before).cloned()
     });
     assert_ne!(no_route["why"], "host_key_unknown", "{no_route}");
     a.call(
