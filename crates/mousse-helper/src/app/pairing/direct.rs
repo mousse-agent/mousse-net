@@ -975,9 +975,7 @@ fn paired_body(
         } else {
             fence.gen_of(&p.identity)?
         };
-        let no = shared.add_outbound(conn, gen, fields).ok()?;
-        super::super::select::start(shared, p.identity, no, gen);
-        Some(no)
+        shared.add_outbound(conn, gen, fields).ok()
     });
     json!({
         "flow": flow,
