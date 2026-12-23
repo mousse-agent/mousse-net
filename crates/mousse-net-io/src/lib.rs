@@ -27,6 +27,10 @@
 // Only `private` (the Windows security calls) may use unsafe code.
 #![deny(unsafe_code)]
 
+// Refuses a must-fail control given to this crate alone, which `build.rs`
+// does not see (`cargo rustc -- --cfg`).
+include!(concat!(env!("OUT_DIR"), "/control_guard.rs"));
+
 pub mod admission;
 pub mod caller;
 pub mod certs;

@@ -9,6 +9,10 @@
 //! ceiling, and the state directory.
 #![forbid(unsafe_code)]
 
+// Refuses a must-fail control given to this crate alone, which `build.rs`
+// does not see (`cargo rustc -- --cfg`).
+include!(concat!(env!("OUT_DIR"), "/control_guard.rs"));
+
 // Must-fail controls plant a bug for tests and never compile into a release
 // build (spec/vectors/README.md, "Must-fail controls").
 #[cfg(all(

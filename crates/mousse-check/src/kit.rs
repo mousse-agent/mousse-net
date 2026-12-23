@@ -13,7 +13,7 @@ use crate::evidence::{self, file_part, DeviceList, Evidence, ResultPayload};
 use crate::manifest::{command_profile, Check, Judge, Manifest};
 use crate::runner::{
     command_for, execute, fail_reason, judge_control, judge_matrix_files, judge_normal,
-    read_matrix_dir, runner_id, RunRecord, RunVerdict, Vars,
+    read_matrix_dir, replaced_during_run, runner_id, RunRecord, RunVerdict, Vars,
 };
 use crate::util::{now_rfc3339, to_hex};
 
@@ -360,7 +360,7 @@ impl Kit {
                     case,
                 };
                 let output = execute(&cmd, &env, local.cwd.as_deref(), &vars, timeout, &log);
-                let judged = match k {
+                let mut judged = match k {
                     None => {
                         let j = judge_normal(c.judge, c, &output);
                         if c.judge == Judge::Matrix {
@@ -371,6 +371,14 @@ impl Kit {
                     }
                     Some(k) => judge_control(c.judge, c, k.expect_reason.as_deref(), &output),
                 };
+                if k.is_some() && judged.verdict == RunVerdict::FailedAsRequired {
+                    if let Some(why) =
+                        replaced_during_run(&cmd, &env, local.cwd.as_deref(), &vars, timeout)
+                    {
+                        judged.verdict = RunVerdict::NoFailLine;
+                        judged.summary = why;
+                    }
+                }
                 let ok = matches!(
                     judged.verdict,
                     RunVerdict::Pass | RunVerdict::FailedAsRequired

@@ -22,6 +22,10 @@ pub mod standin;
 use std::sync::Arc;
 use std::time::Duration;
 
+// Refuses a must-fail control given to this crate alone, which `build.rs`
+// does not see (`cargo rustc -- --cfg`).
+include!(concat!(env!("OUT_DIR"), "/control_guard.rs"));
+
 pub use client::{
     Backoff, CurrentLink, Failure, Hosting, KeyLoad, Plus, PlusKeyStore, PlusState, Returned,
     StoredLink, PLUS_FILE,

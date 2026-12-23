@@ -8,7 +8,7 @@
  *     [--target <cell>] [--result <file>]
  *
  * 1. Builds the debug helper (and, for Phase 1b and later checks,
- *    mousse-check) from this checkout with `cargo build` (RUSTFLAGS and
+ *    mousse-check) from this checkout with `cargo build` (MOUSSE_CONTROL and
  *    CARGO_TARGET_DIR pass through; CARGO picks the cargo binary).
  * 2. Runs `node scripts/net-engine-check.mjs <check id> --out <dir>` in the
  *    app checkout named by MOUSSE_APP_DIR, with MOUSSE_NET_HELPER set to that

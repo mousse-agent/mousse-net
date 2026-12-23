@@ -2,6 +2,10 @@
 //! command line. Pair in person, list and remove grants, and open terminals.
 #![forbid(unsafe_code)]
 
+// Refuses a must-fail control given to this crate alone, which `build.rs`
+// does not see (`cargo rustc -- --cfg`).
+include!(concat!(env!("OUT_DIR"), "/control_guard.rs"));
+
 #[cfg(all(
     not(debug_assertions),
     any(

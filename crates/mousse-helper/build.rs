@@ -1,13 +1,7 @@
 //! Two jobs at compile time:
 //!
-//! - Refuses a release build with a must-fail control (spec/vectors/README.md,
-//!   "Must-fail controls"). The `compile_error!` in the crate only sees
-//!   `debug_assertions`, which a release profile can turn on; this sees the
-//!   profile itself. Profiles that inherit from `release` report `release`.
-//!   It stops a build early when the control is in the global `RUSTFLAGS`,
-//!   and always passes the profile to the crate as `MOUSSE_BUILD_PROFILE`;
-//!   the crate refuses `release` at compile time itself, which also catches
-//!   flags given to it alone (`cargo rustc -- --cfg ...`).
+//! - Applies the must-fail control asked for, if any, and refuses it in a
+//!   release build: `../control_build.rs`.
 //! - Fixes this build's id, `<commit>[-dirty]+<profile>`, in
 //!   `MOUSSE_HELPER_BUILD`, so a result names the build that ran, not the
 //!   checkout it happens to run in. `MOUSSE_BUILD_ID` overrides it (the test
@@ -20,17 +14,13 @@
 use std::path::Path;
 use std::process::Command;
 
+#[path = "../control_build.rs"]
+mod control_build;
+
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=RUSTFLAGS");
-    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    let control = control_build::apply();
     println!("cargo:rerun-if-env-changed=MOUSSE_BUILD_ID");
-    let from_cfg = std::env::var("CARGO_CFG_MOUSSE_CONTROL").ok();
-    let from_flags = std::env::var("CARGO_ENCODED_RUSTFLAGS")
-        .unwrap_or_default()
-        .contains("mousse_control");
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    println!("cargo:rustc-env=MOUSSE_BUILD_PROFILE={profile}");
     // Test hooks (environment variables only tests set) are compiled in
     // only outside the release profile, even when it turns on debug
     // assertions.
@@ -45,13 +35,6 @@ fn main() {
         );
         std::process::exit(1);
     }
-    if profile == "release" && (from_cfg.is_some() || from_flags) {
-        eprintln!(
-            "error: mousse_control ({}) plants a bug for tests; it is not allowed in release builds",
-            from_cfg.as_deref().unwrap_or("set in RUSTFLAGS")
-        );
-        std::process::exit(1);
-    }
     let build = match std::env::var("MOUSSE_BUILD_ID") {
         Ok(id) if !id.trim().is_empty() => id.trim().to_owned(),
         _ => from_git(&profile),
@@ -59,7 +42,7 @@ fn main() {
     println!("cargo:rustc-env=MOUSSE_HELPER_BUILD={build}");
     println!(
         "cargo:rustc-env=MOUSSE_HELPER_CONTROL={}",
-        from_cfg.as_deref().unwrap_or("none")
+        control.as_deref().unwrap_or("none")
     );
 }
 

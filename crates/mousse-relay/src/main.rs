@@ -11,6 +11,10 @@ use mousse_relay::server::{self, ServerConfig};
 use mousse_relay::state::{hex, unhex32, StateDir};
 use mousse_relay::{limits, os_rng};
 
+// Refuses a must-fail control given to this crate alone, which `build.rs`
+// does not see (`cargo rustc -- --cfg`).
+include!(concat!(env!("OUT_DIR"), "/control_guard.rs"));
+
 #[derive(Parser)]
 #[command(name = "mousse-relay", version, about = "Mousse relay")]
 struct Cli {

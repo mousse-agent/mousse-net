@@ -104,7 +104,7 @@ A check with `app = true` runs the Mousse app against the helper built from this
 
 `tools/app-check/run.mjs <check> [--out <dir>] [--route <case>]` is the local command of the app checks.
 
-1. It builds the debug helper from this checkout with `cargo build -p mousse-helper`, so a control's `RUSTFLAGS` apply.
+1. It builds the debug helper from this checkout with `cargo build -p mousse-helper`, so a control's `MOUSSE_CONTROL` applies.
 2. It runs `node scripts/net-engine-check.mjs <check> --out <dir>` in `MOUSSE_APP_DIR`, with `MOUSSE_NET_HELPER` set to that helper and `MOUSSE_NET_ENGINE_HELPER_BUILD` set to its build.
 3. It prints `helper_build=`, then the app's `app_build=` line and its marker line.
 
@@ -136,7 +136,7 @@ With `--control <name>`, `run.mjs` adds that control's environment, which it rea
 
 ### Two setup notes for signing
 
-- **Windows: run the kit from a copy.** App checks build `mousse-check` (for `MOUSSE_CHECK_PROBE_BIN`) in `CARGO_TARGET_DIR`. Windows refuses to replace a running program, so when the kit itself runs from that folder, a control whose `RUSTFLAGS` force a rebuild ends with `exit 2` and `Access is denied`, and `run.mjs: the helper did not build`. Copy `mousse-check.exe` out of the target folder after building it and run the copy.
+- **Windows: run the kit from a copy.** App checks build `mousse-check` (for `MOUSSE_CHECK_PROBE_BIN`) in `CARGO_TARGET_DIR`. Windows refuses to replace a running program, so when the kit itself runs from that folder, a must-fail control, which builds it again, ends with `exit 2` and `Access is denied`, and `run.mjs: the helper did not build`. Copy `mousse-check.exe` out of the target folder after building it and run the copy.
 - **macOS: point the app harness at OpenSSL 3.** The app's checks make their tunnel stand-in's certificates with `openssl`. On macOS that is LibreSSL, whose certificates Node refuses (`ca md too weak`), so every ws and tunnel case fails. Set `MOUSSE_CHECK_OPENSSL` to an OpenSSL 3 binary, for example `/opt/homebrew/bin/openssl`.
 
 ## Hosted cells
