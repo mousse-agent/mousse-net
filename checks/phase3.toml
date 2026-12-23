@@ -347,6 +347,21 @@ control = [
 ]
 
 [[check]]
+id = "phase3.relay-callback"
+title = "A computer let in on the other one's connection gets its manifest and relay keys there, and reaches it through the relay with no direct way, also after the other one stopped using it and both restarted; without a live grant it gets no manifest and no keys; removing the grant ends its sessions and its key at once"
+plan = "spec/wire.md 9.5 \"Over the host's own connection\"; docs/phase34-design.md §B.12"
+targets = ["windows-x64", "macos-arm64", "linux-x64"]
+min_tests = 4
+local = [
+  { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_relay_callback", "--no-fail-fast"] },
+  { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_relay_callback", "--no-fail-fast"] },
+  { target = "linux-x64", host = "linux-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--test", "app_relay_callback", "--no-fail-fast"] },
+]
+control = [
+  { name = "keys-without-grant", breaks = "mousse-keys is answered to a peer without a live grant", env = { RUSTFLAGS = '--cfg mousse_control="keys-without-grant"' } },
+]
+
+[[check]]
 id = "phase3.relay-client"
 title = "The endpoint side of the relay protocol: the peer TLS runs end to end through the splice; a wrong relay key fails in the outer TLS before any relay message; an unlisted caller and an unknown handle are refused at the constant deadline; an allow-set change closes only the removed caller's circuits; an enrollment code registers once; a relay cannot make the target dial more accept legs than its limit"
 plan = "docs/phase34-design.md §B.2 to §B.9 (E-R3, client side)"

@@ -973,11 +973,35 @@ stream (`RESET PROTOCOL_ERROR`).
 
 | Label | Minor | Opened by | Carries |
 |---|---|---|---|
-| `mousse-keys` | 1 | caller, on every new connection to a host, as its first stream | caller → host: `{1: caller relay public key (65, SEC1)}`; host → caller: `{1: pair secret (32)}`; then both finish. The host answers only on a connection bound to a live grant |
-| `mousse-manifest` | 1 | host, once the caller has opened a stream, and again on every change | one signed manifest envelope (below); then the host finishes |
+| `mousse-keys` | 1 | caller, on every new connection to a host, as its first stream | caller → host: `{1: caller relay public key (65, SEC1)}`; host → caller: `{1: pair secret (32)}`; then both finish. The host answers only on a connection bound to a live grant. Also over the host's own connection to the caller (below) |
+| `mousse-manifest` | 1 | host, once the caller has opened a stream, and again on every change. Also over the host's own connection to the caller (below) | one signed manifest envelope (below); then the host finishes |
 | `mousse-grants` | 2 | host, to a caller whose live grant has role `owner` | `{1: [{1: identity key (65), 2: grant id (uint), 3: role (text), 4: name (text)}]}`: every grant on the host, at the stream's start and again on every change |
 | `mousse-removal` | 2 | caller | caller → host: one signed removal envelope; host → caller: `{1: removal id (16), 2: result (0 applied, 1 stale, 2 refused)}`; then both finish |
 | `mousse-punch` | 4 (opened from agreed minor 7, section 2) | caller, one stream per direct QUIC attempt (section 14) | host → caller: ready (`{1: 1}`); caller → host: one offer; host → caller: one answer; then both finish. Each message is at most 4096 bytes. The host sends ready and answers only on a connection bound to a live grant whose `ways` include `quic` and where neither side removed `quic://direct`, never on a join-only one |
+
+**Over the host's own connection.** In the table, host and caller name the
+two sides of the access: the caller is granted access to the host. A device
+may be granted access by an endpoint that dialled it, and never have dialled
+that endpoint itself; without a direct way it could then never reach it. So
+the same two streams also run on a connection the *host* dialled to the
+caller:
+
+- The host opens `mousse-manifest` there only while it holds a live grant
+  for the authenticated peer in its own table (8, step 5): when the
+  connection is up, when the grant is made, and on every change of the
+  manifest.
+- A receiver acts on it only if it holds a record of that host, or once it
+  makes one while the connection is up. It then opens `mousse-keys` on that
+  connection.
+- The host answers `mousse-keys` there only under that live grant, read
+  again before the key is stored. Without one it answers `RESET
+  REFUSED_STREAM`, and the connection stays up. Neither stream gives any
+  access: a key is stored for a grant that exists, and goes with it.
+
+A build from before this rule answers a `mousse-manifest` there with `RESET
+REFUSED_STREAM`, as any engine stream it does not take, and sends none; so
+no `mousse-keys` follows, and the caller stays without relay keys until it
+has a connection of its own to the host.
 
 **The caller key** is one P-256 key per caller and host; a relay admits a
 call by its fingerprint (`relay.md`). The pair secret is one 32-byte
