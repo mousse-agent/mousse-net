@@ -1118,18 +1118,18 @@ async fn writer(
     };
     // `None`: the connection ended without a close of the relay's own.
     let code = loop {
-        let next = batch.next.take();
         let cmd = tokio::select! {
             biased;
-            code = &mut close => {
-                batch.next = next;
-                break code.ok();
-            }
-            cmd = async { rx.recv().await }, if next.is_none() => match cmd {
+            code = &mut close => break code.ok(),
+            cmd = async {
+                match batch.next.take() {
+                    Some(cmd) => Some(cmd),
+                    None => rx.recv().await,
+                }
+            } => match cmd {
                 Some(cmd) => cmd,
                 None => break None,
             },
-            else => unreachable!(),
         };
         batch.fill(cmd, &mut rx);
         let permits = batch.permits();
