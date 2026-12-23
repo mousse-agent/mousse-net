@@ -33,3 +33,9 @@ wasm-bindgen-test = "=0.3.80"
 [features]
 # A stand-in code exchange for tests and the simulator. Not secure.
 insecure-test-exchange = []
+
+# Cost per byte and per message: `cargo bench -p mousse-net-core --bench mux`.
+# Not built by `cargo test`.
+[[bench]]
+name = "mux"
+harness = false
