@@ -1262,7 +1262,7 @@ fn settle(shared: &Shared, tickets: &[[u8; 32]]) {
     }
 }
 
-fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+fn add_grant(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     let identity = match str_field(map, "identity").map(identity_from_hex) {
         Some(Ok(identity)) => identity,
         _ => return error(id, "bad_request", "grant.add needs identity (hex)"),
@@ -1294,13 +1294,16 @@ fn add_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         .host
         .add_grant_as(identity, name.to_owned(), receipt, role, ways)
     {
-        Ok((grant, already)) => json!({
-            "re": id,
-            "grant": grant.id.0,
-            "role": grant.role.as_str(),
-            "ways": grant.ways.names(),
-            "already": already,
-        }),
+        Ok((grant, already)) => {
+            super::relay::granted(shared, &identity);
+            json!({
+                "re": id,
+                "grant": grant.id.0,
+                "role": grant.role.as_str(),
+                "ways": grant.ways.names(),
+                "already": already,
+            })
+        }
         Err(e @ NetError::Store(_)) => error(
             id,
             "store_failed",
@@ -1357,7 +1360,7 @@ fn remove_grant(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value 
     }
 }
 
-fn add_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+fn add_peer(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     let identity = match str_field(map, "identity").map(identity_from_hex) {
         Some(Ok(identity)) => identity,
         _ => return error(id, "bad_request", "peer.add needs identity (hex)"),
@@ -1412,6 +1415,7 @@ fn add_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
     match updated {
         Ok(()) => {
             shared.keep.kick(super::paths::Kick::Reset(Some(identity)));
+            super::relay::use_offers(shared, &identity);
             json!({"re": id, "already": already})
         }
         Err(e) => error(id, "store_failed", e.to_string()),
