@@ -23,6 +23,8 @@
 //! - The grant is saved before the reply, also when it existed and an
 //!   earlier save failed.
 
+use std::sync::Arc;
+
 use mousse_net_core::grants::{validate_name, Grant, Role, MAX_NAME_LEN};
 use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_io::store::identity_from_hex;
@@ -37,7 +39,7 @@ use super::roles::{optional_role, optional_ways};
 const FIELDS: [&str; 6] = ["op", "id", "conn", "name", "role", "ways"];
 
 /// `grant.add_connected`.
-pub(super) fn add_connected(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+pub(super) fn add_connected(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     // Must-fail control (tests only): the identity is taken from the
     // request when it names one.
     let trusts_request = cfg!(mousse_control = "connected-grant-trusts-request-identity");
@@ -123,7 +125,10 @@ pub(super) fn add_connected(shared: &Shared, id: &Value, map: &Map<String, Value
         .host
         .add_grant_connected(&conn, inbound, identity, name, role.clone(), ways);
     match added {
-        Ok((grant, already)) => reply(shared, id, grant, role, already),
+        Ok((grant, already)) => {
+            super::super::relay::granted(shared, &grant.identity);
+            reply(shared, id, grant, role, already)
+        }
         Err(ConnectedGrantError::Paused) => super::paused(shared, id),
         Err(ConnectedGrantError::Closing) => {
             error(id, "no_conn", format!("connection {no} is closing"))

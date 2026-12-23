@@ -1625,7 +1625,6 @@ async fn read_one(stream: mousse_net_io::StreamReader, max: usize) -> Option<Vec
     }
 }
 
-/// Host: a caller enrolls its caller key for this pairing.
 /// Whether `mousse-keys` may enroll a caller key for `grant`: pairing
 /// grants only. An account grant's caller key and slot come from the
 /// account pair secret (docs/account-trust-design.md §7.1).
@@ -1633,7 +1632,32 @@ fn keys_allowed(grant: &mousse_net_core::grants::Grant) -> bool {
     grant.source == GrantSource::Local || cfg!(mousse_control = "account-keys-enroll")
 }
 
-pub async fn serve_keys(shared: Arc<Shared>, conn: Arc<Connection>, stream: MuxStream) {
+/// The grant the peer of `conn` is served under here: the one an inbound
+/// connection is live under, or on this computer's own connection to it
+/// the live grant this computer holds for it (wire.md 8, step 5). None
+/// while networking is paused.
+fn grant_for(
+    shared: &Shared,
+    conn: &Connection,
+    inbound: bool,
+) -> Option<mousse_net_core::grants::Grant> {
+    if inbound {
+        shared.host.grant_of(conn.id())
+    } else if shared.removal.is_paused() {
+        None
+    } else {
+        shared.host.live_grant(conn.peer())
+    }
+}
+
+/// Host: a caller enrolls its caller key for this pairing, on its own
+/// connection (`inbound`) or on this computer's connection to it.
+pub async fn serve_keys(
+    shared: Arc<Shared>,
+    conn: Arc<Connection>,
+    inbound: bool,
+    stream: MuxStream,
+) {
     let (reader, writer) = stream.split();
     let peer = short_id(conn.peer());
     let refuse = |code: ErrorCode, why: &str| {
@@ -1648,8 +1672,16 @@ pub async fn serve_keys(shared: Arc<Shared>, conn: Arc<Connection>, stream: MuxS
         refuse(ErrorCode::ProtocolError, "malformed request");
         return;
     };
-    let Some(grant) = shared.host.grant_of(conn.id()) else {
-        refuse(ErrorCode::RefusedStream, "no live grant on the connection");
+    let Some(grant) = grant_for(&shared, &conn, inbound) else {
+        // Must-fail control (tests only): a peer without a grant gets an
+        // answer.
+        if cfg!(mousse_control = "keys-without-grant") {
+            let answer = encode_keys_answer(&random_bytes::<32>());
+            let _ = engine_stream::write(&writer, &answer).await;
+            writer.finish();
+            return;
+        }
+        refuse(ErrorCode::RefusedStream, "no live grant for it");
         return;
     };
     if !keys_allowed(&grant) {
@@ -1670,7 +1702,7 @@ pub async fn serve_keys(shared: Arc<Shared>, conn: Arc<Connection>, stream: MuxS
         let _io = guard(&shared.relay.io);
         // The grant may have ended (or been replaced) since it was read; a
         // key for it would erase the replacement's.
-        if shared.host.grant_of(conn.id()).map(|g| g.id) != Some(grant.id) {
+        if grant_for(&shared, &conn, inbound).map(|g| g.id) != Some(grant.id) {
             refuse(ErrorCode::RefusedStream, "the grant ended meanwhile");
             return;
         }
@@ -1839,6 +1871,15 @@ pub fn caller_fingerprint(shared: &Shared, pin: &IdentityPublicKey) -> Option<St
         .map(|k| hex(&k.public_key().fingerprint()))
 }
 
+/// Whether this device has a stored record of the host `pin`: without one,
+/// nothing the host offers on its own connection is kept.
+fn paired(shared: &Shared, pin: &IdentityPublicKey) -> bool {
+    let key = hex(pin.as_bytes());
+    PeerStore::in_dir(&shared.info.state_dir)
+        .load()
+        .is_ok_and(|list| list.iter().any(|p| p.identity == key))
+}
+
 /// Caller: on every new outbound connection, enroll the caller key, beside
 /// the app's streams (an engine stream takes an engine place, not one of
 /// the app's). The host keeps the same pair secret for the same grant, so
@@ -1846,7 +1887,12 @@ pub fn caller_fingerprint(shared: &Shared, pin: &IdentityPublicKey) -> Option<St
 /// heals a host that lost its copy, and is a caller stream, after which
 /// the host may open `mousse-manifest` (the engine lets a host open
 /// streams only once its caller has opened one).
-pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
+///
+/// Also on a host's own connection to this device (`inbound`), once the
+/// host offered its manifest there ([`use_offer`]): a device that never
+/// got a connection of its own to the host can then call it through a
+/// relay. The host answers under its live grant for this device.
+pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection, inbound: bool) {
     if shared.relay.seed().is_err() {
         return;
     }
@@ -1925,6 +1971,14 @@ pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
         peer_entry(shared, &pin)?;
         let key = hex(pin.as_bytes());
         let _io = guard(&shared.relay.io);
+        // The host's own connection stays up when this device forgets the
+        // host, which drops this file's entry under the same lock.
+        if inbound && !paired(shared, &pin) {
+            let mut file = shared.relay.files.peers()?;
+            file.peers.retain(|p| p.identity != key);
+            shared.relay.files.save_peers(file)?;
+            return Ok(false);
+        }
         let mut file = shared.relay.files.peers()?;
         let p = entry_mut(&mut file, &key);
         let before = p.clone();
@@ -1950,14 +2004,19 @@ pub async fn ensure_keys(shared: &Arc<Shared>, conn: &Connection) {
         Ok(true) => {
             applog::line(format!("caller key enrolled with {}", short_id(&pin)));
             shared.event(json!({"ev": "peer.keys", "identity": hex(pin.as_bytes())}));
+            if inbound {
+                // The host can be called through its relays from now on.
+                shared.keep.kick(super::paths::Kick::Reset(Some(pin)));
+            }
         }
         Ok(false) => {}
     }
 }
 
 /// Host: send the current manifest on an inbound connection (once the
-/// caller has opened a stream on it).
-pub fn send_manifest(shared: &Arc<Shared>, no: u64, conn: Arc<Connection>) {
+/// caller has opened a stream on it), or on this computer's own connection
+/// to a device it holds a live grant for.
+pub fn send_manifest(shared: &Arc<Shared>, no: u64, conn: Arc<Connection>, inbound: bool) {
     if guard(&shared.relay.manifest).is_none() {
         return;
     }
@@ -1970,6 +2029,9 @@ pub fn send_manifest(shared: &Arc<Shared>, no: u64, conn: Arc<Connection>) {
         let Some((_, envelope)) = guard(&shared.relay.manifest).clone() else {
             return;
         };
+        if !inbound && grant_for(&shared, &conn, inbound).is_none() {
+            return;
+        }
         if !guard(&shared.relay.manifest_sent).insert(no) {
             return;
         }
@@ -1988,6 +2050,27 @@ pub fn send_manifest(shared: &Arc<Shared>, no: u64, conn: Arc<Connection>) {
     });
 }
 
+/// Host: `identity` was granted access: the manifest goes out on this
+/// computer's own connections to it, so it can enroll its caller key there.
+pub fn granted(shared: &Arc<Shared>, identity: &IdentityPublicKey) {
+    for (no, conn) in conns_where(shared, |e| !e.inbound && e.identity == *identity) {
+        guard(&shared.relay.manifest_sent).remove(&no);
+        send_manifest(shared, no, conn, false);
+    }
+}
+
+fn conns_where(
+    shared: &Shared,
+    wanted: impl Fn(&super::ConnEntry) -> bool,
+) -> Vec<(u64, Arc<Connection>)> {
+    super::lock(&shared.core)
+        .conns
+        .iter()
+        .filter(|(_, e)| wanted(e) && !e.conn.is_closing())
+        .map(|(no, e)| (*no, e.conn.clone()))
+        .collect()
+}
+
 /// A connection went down: forget what was sent on it.
 pub fn conn_gone(shared: &Shared, no: u64) {
     guard(&shared.relay.manifest_sent).remove(&no);
@@ -1998,14 +2081,11 @@ pub fn conn_gone(shared: &Shared, no: u64) {
 
 fn broadcast_manifest(shared: &Arc<Shared>) {
     guard(&shared.relay.manifest_sent).clear();
-    let inbound: Vec<(u64, Arc<Connection>)> = super::lock(&shared.core)
-        .conns
-        .iter()
-        .filter(|(_, e)| e.inbound && e.caller_opened)
-        .map(|(no, e)| (*no, e.conn.clone()))
-        .collect();
-    for (no, conn) in inbound {
-        send_manifest(shared, no, conn);
+    for (no, conn) in conns_where(shared, |e| e.inbound && e.caller_opened) {
+        send_manifest(shared, no, conn, true);
+    }
+    for (no, conn) in conns_where(shared, |e| !e.inbound) {
+        send_manifest(shared, no, conn, false);
     }
 }
 
@@ -2121,6 +2201,51 @@ pub async fn read_manifest(shared: Arc<Shared>, pin: IdentityPublicKey, stream: 
     };
     writer.finish();
     take_manifest(&shared, &pin, &bytes);
+}
+
+/// Caller: a host sent its manifest on its own connection to this device.
+/// It is held with the connection, so a record of the host that comes
+/// later (`peer.add`) finds it, and used if there is one already.
+pub async fn read_offer(shared: Arc<Shared>, no: u64, stream: MuxStream) {
+    let (reader, writer) = stream.split();
+    let Some(bytes) = read_one(reader, RELAY_MESSAGE_MAX).await else {
+        writer.reset(ErrorCode::ProtocolError);
+        return;
+    };
+    writer.finish();
+    let conn = {
+        let mut core = super::lock(&shared.core);
+        let Some(entry) = core.conns.get_mut(&no) else {
+            return;
+        };
+        entry.offer = Some(bytes.clone());
+        entry.conn.clone()
+    };
+    use_offer(&shared, &conn, &bytes).await;
+}
+
+/// Caller: a record of the host `pin` was added: use what it offered on its
+/// own connections to this device.
+pub fn use_offers(shared: &Arc<Shared>, pin: &IdentityPublicKey) {
+    let offers: Vec<_> = super::lock(&shared.core)
+        .conns
+        .values()
+        .filter(|e| e.inbound && e.identity == *pin && !e.conn.is_closing())
+        .filter_map(|e| Some((e.conn.clone(), e.offer.clone()?)))
+        .collect();
+    for (conn, bytes) in offers {
+        let shared = shared.clone();
+        tokio::spawn(async move { use_offer(&shared, &conn, &bytes).await });
+    }
+}
+
+/// Keep the manifest a paired host offered on its own connection, and
+/// enroll the caller key for it there.
+async fn use_offer(shared: &Arc<Shared>, conn: &Connection, bytes: &[u8]) {
+    if paired(shared, conn.peer()) {
+        take_manifest(shared, conn.peer(), bytes);
+        ensure_keys(shared, conn, true).await;
+    }
 }
 
 /// Caller: keep `bytes`, a manifest from the session or from the host's
