@@ -500,7 +500,7 @@ struct Inner<F: CodeExchangeFactory> {
     /// A device waiting for Allow dialed again ([`Host::account_asked_again`]).
     account_asks: broadcast::Sender<PendingAccount>,
     /// Run under this lock whenever the grant table changes (Phase 7: the
-    /// puncher disarms attempts whose grant is gone or no longer owner).
+    /// puncher disarms attempts whose grant is gone or lost the `quic` way).
     grant_hook: Option<GrantHook>,
     clock: Arc<dyn Clock>,
 }
@@ -597,14 +597,12 @@ impl<F: CodeExchangeFactory> Clone for Host<F> {
     }
 }
 
-/// Whether `grant` may have a direct QUIC path punched (§4.3): the owner
-/// role, and `quic` among the ways its device may come in on. Checked when
-/// an offer arms and again when a grant changes (which disarms).
+/// Whether `grant` may have a direct QUIC path punched (§4.3): `quic`
+/// among the ways its device may come in on, whatever its role. Checked
+/// when an offer arms and again when a grant changes (which disarms).
 pub fn punch_allowed(grant: &Grant) -> bool {
-    grant.role == Role::owner()
-        // Must-fail control (tests only): the grant's ways are not looked at.
-        && (grant.ways.contains(Way::Quic)
-            || cfg!(mousse_control = "punch-ignores-ways"))
+    // Must-fail control (tests only): the grant's ways are not looked at.
+    grant.ways.contains(Way::Quic) || cfg!(mousse_control = "punch-ignores-ways")
 }
 
 /// Whether a connection of listener `kind` can come in on `way`.
@@ -2009,16 +2007,13 @@ where
             // A direct QUIC path: the attempt's peer, live under the
             // attempt's grant, now. Must-fail control (`quic-trusts-outer`):
             // the outer handshake is taken as enough.
-            // Checked here, under the lock removals and role edits take:
-            // the grant is still `owner` (direct QUIC is owner-only until
-            // the per-peer setting exists) and the attempt is still armed
-            // (not expired, won, disarmed or cancelled).
+            // Checked here, under the lock removals and grant edits take:
+            // the grant still allows direct QUIC ([`punch_allowed`]) and
+            // the attempt is still armed (not expired, won, disarmed or
+            // cancelled).
             if let Some((want, grant, attempt_live)) = expect {
                 let live = matches!(gate.state(), GateState::Live { grant: g } if *g == grant)
-                    && inner
-                        .grants
-                        .get(grant)
-                        .is_some_and(|g| g.role == mousse_net_core::grants::Role::owner())
+                    && inner.grants.get(grant).is_some_and(punch_allowed)
                     && attempt_live();
                 if !cfg!(mousse_control = "quic-trusts-outer") && (peer != want || !live) {
                     gate.close(ErrorCode::NotAuthorized);
@@ -2576,11 +2571,10 @@ where
     }
 
     /// Run `f` under the host lock if `conn` is bound to `grant`, the grant
-    /// is live, its role is `owner` and its ways include `quic`; `None`
-    /// otherwise ([`punch_allowed`]). A removal or role
-    /// edit waits for `f`, so whatever `f` sets up is seen by the grant
-    /// hook. Must-fail control (`punch-on-join-only`): any connection
-    /// passes.
+    /// is live and its ways include `quic`; `None` otherwise
+    /// ([`punch_allowed`]). A removal or ways edit waits for `f`, so
+    /// whatever `f` sets up is seen by the grant hook. Must-fail control
+    /// (`punch-on-join-only`): any connection passes.
     pub fn with_owner_grant<R>(
         &self,
         conn: ConnectionId,

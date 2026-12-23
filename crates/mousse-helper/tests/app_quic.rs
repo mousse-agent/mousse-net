@@ -101,7 +101,7 @@ fn setup_full(
     let a_end = Endpoint::init(&format!("{tag}a"));
     let b_end = Endpoint::init(&format!("{tag}b"));
     let mut a = a_end.app("hostA", &env);
-    a.hello();
+    hello_as(&mut a, role);
     if !enroll_late {
         let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
         assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
@@ -123,7 +123,7 @@ fn setup_full(
         // the relay enrolled into the running helper.
         a.kill();
         a = a_end.app("hostA", &env);
-        a.hello();
+        hello_as(&mut a, role);
         let enrolled = a.call("relay.enroll", json!({"link": relay.link()}));
         assert_eq!(enrolled["relay"]["state"], "registered", "{enrolled}");
         // B finds A at its new route, so A lists B's caller key at the
@@ -163,7 +163,7 @@ fn setup_full(
         } else {
             a_end.app("hostA", &env)
         };
-        a.hello();
+        hello_as(&mut a, role);
     }
     wait_until("A registered again", || {
         let list = a.call("relay.list", json!({}));
@@ -217,6 +217,20 @@ fn setup_full(
         a,
         b,
     }
+}
+
+/// `hello`; an app whose devices have a `role` takes `grant-roles`, or its
+/// helper would hold their traffic back from it.
+fn hello_as(app: &mut App, role: Option<&str>) {
+    if role.is_none() {
+        app.hello();
+        return;
+    }
+    let reply = app.call(
+        "hello",
+        json!({"proto": [1, 2], "name": "hostA", "features": ["grant-roles"]}),
+    );
+    app.identity = reply["identity"].as_str().unwrap().to_owned();
 }
 
 /// Pair B with A, granted `role` if given.
@@ -511,34 +525,111 @@ fn the_relay_carries_the_host_again_when_the_quic_path_dies() {
     );
 }
 
-/// A grant that is not the owner's gets no QUIC path: B sends no offer
-/// (so no candidates) and the session stays relayed.
+/// Direct QUIC follows the grant's ways, not its role (the app grants
+/// `work` or `view`, never `owner`): B goes from the relay to QUIC.
 #[test]
-fn a_non_owner_grant_gets_no_quic_path() {
-    let fx = setup_as("q5", "1", Some("member"));
+fn a_work_device_goes_direct() {
+    goes_direct_and_loses_it_with_its_way("q5w", "work");
+}
+
+/// The same for a device that may only look.
+#[test]
+fn a_view_device_goes_direct() {
+    goes_direct_and_loses_it_with_its_way("q5v", "view");
+}
+
+/// B, granted `role`, moves from the relay to QUIC. Once `quic` is taken
+/// out of its ways the QUIC path closes, and B stays on the relay.
+fn goes_direct_and_loses_it_with_its_way(tag: &str, role: &str) {
+    let mut fx = setup_as(tag, "1", Some(role));
+    let first = nth_up(&fx.b, 0);
+    assert_eq!(first["route"]["kind"], "relay", "{first}");
+    let (_, quic) = move_to_quic(&mut fx);
+    let up = fx.b.event("conn.up", |m| m["conn"] == quic);
+    assert_eq!(up["route"]["kind"], "quic", "{up}");
+    fx.b.call("path.reopened", json!({"conn": quic}));
+    let b_id = fx.b.identity.clone();
+    assert_eq!(grant_row(&mut fx.a, &b_id)["role"], role);
+    carry(&mut fx.b, quic, &mut fx.a, "mousse.rpc", "bulk", b"direct");
+
+    let ups = fx.b.events("conn.up").len();
+    set_ways(&mut fx.a, &b_id, &["lan", "relay"]);
+    fx.b.event("conn.down", |m| m["conn"] == quic);
+    let again = fx.b.wait("B back on the relay", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "conn.up")
+            .nth(ups)
+            .cloned()
+    });
+    assert_eq!(again["route"]["kind"], "relay", "{again}");
+    std::thread::sleep(Duration::from_millis(3_000));
+    assert!(
+        fx.b.events("conn.up")[ups..]
+            .iter()
+            .all(|m| m["route"]["kind"] != "quic"),
+        "B went direct without the way"
+    );
+}
+
+/// A grant without the `quic` way never goes direct, whatever its role.
+#[test]
+fn a_work_device_without_the_quic_way_stays_relayed() {
+    let mut fx = setup_as("q5n", "1", Some("work"));
+    let b_id = fx.b.identity.clone();
+    // Before B's first punch could end: the grant decides when it arms.
+    fx.b.kill();
+    set_ways(&mut fx.a, &b_id, &["lan", "relay"]);
+    let mut env = FAST.to_vec();
+    env.push(("QUIC", "1"));
+    fx.b = fx._b_end.app("peerB", &env);
+    fx.b.hello();
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
-    std::thread::sleep(Duration::from_millis(3_000));
-    assert!(fx.b.events("path.reopen").is_empty());
-    assert!(fx
-        .a
-        .events("conn.up")
-        .iter()
-        .all(|m| m["route"]["kind"] != "quic"));
-    // No attempt was made: the host never saw an offer.
-    // Only what the switch and the interfaces offer is logged (at start
-    // and after a network change), nothing about an attempt.
-    let log = std::fs::read_to_string(fx.b.dir.join("helper.log")).unwrap_or_default();
-    let tried = log.lines().any(|l| {
-        l.contains("QUIC")
-            && !l.contains("direct QUIC on;")
-            && !l.contains("direct QUIC after the change:")
+    // B asked, and A refused it.
+    wait_until("B's refused try", || {
+        log_of(&fx.b).contains("direct QUIC")
+            && fx
+                .b
+                .events("path.direct")
+                .iter()
+                .any(|m| m["why"] == "host_off")
     });
-    assert!(!tried, "B tried to punch: {log}");
-    assert!(
-        !log_of(&fx.a).contains("direct QUIC attempt"),
-        "an offer reached A"
+    assert!(fx.b.events("path.reopen").is_empty());
+    let conn = relayed["conn"].as_u64().unwrap();
+    carry(
+        &mut fx.b,
+        conn,
+        &mut fx.a,
+        "mousse.rpc",
+        "interactive",
+        b"still relayed",
     );
+}
+
+/// An edit of the role takes no direct path away. It closes every path of
+/// the grant, the relayed one too, since each was let in under the old
+/// role; B comes back and goes direct again.
+#[test]
+fn a_device_goes_direct_again_after_its_role_changed() {
+    let mut fx = setup_as("q5r", "1", Some("work"));
+    let (_, quic) = move_to_quic(&mut fx);
+    fx.b.call("path.reopened", json!({"conn": quic}));
+    let b_id = fx.b.identity.clone();
+    let row = grant_row(&mut fx.a, &b_id);
+    fx.a.call(
+        "grant.set_role",
+        json!({"grant": row["grant"], "expected_revision": row["revision"], "role": "view"}),
+    );
+    fx.b.event("conn.down", |m| m["conn"] == quic);
+    fx.b.wait("B direct again", WAIT, |st| {
+        st.messages
+            .iter()
+            .filter(|m| m["ev"] == "conn.up" && m["dir"] == "out" && m["route"]["kind"] == "quic")
+            .nth(1)
+            .cloned()
+    });
+    assert_eq!(grant_row(&mut fx.a, &b_id)["role"], "view");
 }
 
 /// With `MOUSSE_NET_QUIC_LAN=0` on both sides and a relay that observes

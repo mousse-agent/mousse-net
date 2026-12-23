@@ -362,7 +362,7 @@ The inner session is the same pinned TLS session as on every other route
 | State exhaustion | A bounded set of armed attempts that expire, their own pre-auth budget (`PREAUTH_QUIC`), relay token state bounded by circuits. |
 | Revocation | Removing a grant cancels its armed attempts and closes its QUIC paths with its other connections. |
 | Path flapping | A QUIC path that dies within 60 s holds attempts off (60 s doubling to 30 min), tracked apart from the LAN; at most 5 attempts per network. |
-| Unwanted disclosure | Only owner grants punch, enforced by caller and host, so addresses are shared only between one person's own devices; direct QUIC is on by default and `MOUSSE_NET_QUIC=0` is an emergency kill switch ([`privacy.md`](privacy.md)). |
+| Unwanted disclosure | Only a grant with `quic` among its `ways` punches, enforced by the host, whatever its role, so any paired device the owner allows may learn the other's addresses; a host that refuses gives none of its own, though the caller has sent its offer by then; direct QUIC is on by default and `MOUSSE_NET_QUIC=0` is an emergency kill switch ([`privacy.md`](privacy.md)). |
 
 - **Switching is the existing renewal rule.** The QUIC path is a candidate
   until the app reopens its channels on it (`path.reopened`); only then

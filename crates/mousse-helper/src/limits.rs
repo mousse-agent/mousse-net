@@ -99,7 +99,7 @@ mousse_net_core::define_limits! {
         keep_retry_max_ms = "KEEP_RETRY_MAX_MS": 60_000, [10, 3_600_000];
         /// Direct QUIC (Phase 7), on by default and used whenever it works. 0 is an emergency kill switch, not a user setting: no UDP socket, `mousse-punch` refused, no attempts.
         quic = "QUIC": 1, [0, 1];
-        /// Direct QUIC over the local network: 1 (the default) offers this device's LAN addresses to owner peers and pings their on-link LAN candidates; 0 turns the local network off for punching (public and IPv6 paths only). Independent of the TCP `lan` route.
+        /// Direct QUIC over the local network: 1 (the default) offers this device's LAN addresses to peers it may punch to and pings their on-link LAN candidates; 0 turns the local network off for punching (public and IPv6 paths only). Independent of the TCP `lan` route.
         quic_lan = "QUIC_LAN": 1, [0, 1];
         /// Oldest removal ("remove on all my hosts") a host accepts or an admin device keeps queued; also how long a host keeps removal ids (tighten only).
         removal_max_age_secs = "REMOVAL_MAX_AGE_SECS": 2_592_000, [86_400, 2_592_000];
