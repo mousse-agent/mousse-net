@@ -119,7 +119,7 @@ control = [
 
 [[check]]
 id = "phase7.ipv6-punch"
-title = "IPv6 punch candidates: at most 2 global unicast IPv6 addresses after the IPv4 ones, temporary first, never link-local, ULA, loopback or multicast; the host accepts QUIC on its IPv6 socket; an IPv6 bind failure leaves IPv4 punching alone"
+title = "IPv6 punch candidates: the one global unicast IPv6 address the OS sends from, after the IPv4 ones, never link-local, ULA, loopback or multicast; the host accepts QUIC on its IPv6 socket; an IPv6 bind failure leaves IPv4 punching alone"
 plan = "docs/phase7-quic-design.md §3"
 targets = ["linux-x64"]
 min_tests = 10
