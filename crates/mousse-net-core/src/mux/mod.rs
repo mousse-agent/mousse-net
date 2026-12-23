@@ -13,7 +13,6 @@ mod liveness_tests;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::ops::Bound;
 
 pub use frame::{
     decode as decode_frame, frame_type, Frame, FrameError, PriorityClass, StreamId, HEADER_LEN,
@@ -317,12 +316,68 @@ impl Stream {
     }
 }
 
+/// The ids of the streams for which [`Stream::ready`] holds, by class, in
+/// order. Whatever changes a stream's queue, credit or `FIN` calls
+/// [`ReadyStreams::update`]. Debug builds compare it with the streams each
+/// time a frame is chosen.
+#[derive(Default)]
+struct ReadyStreams([Vec<u32>; 2]);
+
+impl ReadyStreams {
+    fn update(&mut self, id: u32, stream: &Stream) {
+        let ids = &mut self.0[stream.class as usize];
+        match (ids.binary_search(&id), stream.ready()) {
+            (Err(at), true) => ids.insert(at, id),
+            (Ok(at), false) => {
+                ids.remove(at);
+            }
+            _ => {}
+        }
+    }
+
+    fn remove(&mut self, id: u32, stream: &Stream) {
+        let ids = &mut self.0[stream.class as usize];
+        if let Ok(at) = ids.binary_search(&id) {
+            ids.remove(at);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0.iter_mut().for_each(Vec::clear);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(Vec::is_empty)
+    }
+
+    /// The first ready stream after `after`, going round to the lowest id.
+    fn next(&self, class: PriorityClass, after: u32) -> Option<u32> {
+        let ids = &self.0[class as usize];
+        let at = ids.partition_point(|&id| id <= after);
+        ids.get(at).or(ids.first()).copied()
+    }
+
+    fn matches(&self, streams: &BTreeMap<u32, Stream>) -> bool {
+        [PriorityClass::Interactive, PriorityClass::Bulk]
+            .iter()
+            .all(|&class| {
+                streams
+                    .iter()
+                    .filter(|(_, s)| s.class == class && s.ready())
+                    .map(|(id, _)| id)
+                    .eq(&self.0[class as usize])
+            })
+    }
+}
+
 /// One connection's multiplexer.
 pub struct Mux {
     role: MuxRole,
     next_local_id: u32,
     highest_peer_id: u32,
     streams: BTreeMap<u32, Stream>,
+    /// Streams with a frame to send, so that quiet ones cost nothing.
+    ready: ReadyStreams,
     control: VecDeque<Frame>,
     rx: Vec<u8>,
     last_sent: Millis,
@@ -405,6 +460,7 @@ impl Mux {
             },
             highest_peer_id: 0,
             streams: BTreeMap::new(),
+            ready: ReadyStreams::default(),
             control: VecDeque::new(),
             rx: Vec::new(),
             last_sent: now,
@@ -520,6 +576,7 @@ impl Mux {
             return Err(StreamError::Finished);
         }
         s.out.extend(bytes);
+        self.ready.update(stream.0, s);
         Ok(())
     }
 
@@ -533,6 +590,7 @@ impl Mux {
             return Err(StreamError::Finished);
         }
         s.fin_queued = true;
+        self.ready.update(stream.0, s);
         Ok(())
     }
 
@@ -641,6 +699,7 @@ impl Mux {
         let Some(s) = self.streams.remove(&stream.0) else {
             return false;
         };
+        self.ready.remove(stream.0, &s);
         self.receive_reserved[s.budget] -= s.recv_reserved - s.recv_unreleased;
         if s.recv_unreleased > 0 {
             self.retired_unread
@@ -685,6 +744,7 @@ impl Mux {
         }
         self.closing = Some(code);
         self.streams.clear();
+        self.ready.clear();
         self.control.clear();
         self.control.push_back(Frame::GoAway { code });
     }
@@ -720,15 +780,24 @@ impl Mux {
         if self.closing.is_some() {
             return Ok(Vec::new());
         }
-        self.rx.extend_from_slice(bytes);
+        // Only the start of a frame whose end has not arrived is kept: whole
+        // frames are read where they are.
+        let mut held = std::mem::take(&mut self.rx);
+        let input = if held.is_empty() {
+            bytes
+        } else {
+            held.extend_from_slice(bytes);
+            &held
+        };
+        let mut read = 0;
         let mut events = Vec::new();
         loop {
-            let (frame, used) = match decode_frame(&self.rx) {
+            let (frame, used) = match decode_frame(&input[read..]) {
                 Ok(Some(parsed)) => parsed,
                 Ok(None) => break,
                 Err(e) => return Err(self.fail(e.code())),
             };
-            self.rx.drain(..used);
+            read += used;
             if let Frame::Pong { opaque } = &frame {
                 if self
                     .outstanding_ping
@@ -743,16 +812,24 @@ impl Mux {
             // After the frame (one on a call's own stream answers it): a call
             // sent less than a probe wait ago still has nothing back, so the
             // frame may have left the peer before that call reached it.
+            // Only a waiting check asks, so only then are the streams read.
             let probe_ms = self.waits.call_probe_ms;
             let call_waiting = !self.transport_watched
+                && matches!(self.liveness, Liveness::Waiting { .. })
                 && self
                     .streams
                     .values()
                     .any(|s| s.awaiting_since.is_some_and(|t| now.since(t) < probe_ms));
             self.liveness_step(Step::Received { now, call_waiting })?;
             if self.closing.is_some() {
-                break;
+                return Ok(events);
             }
+        }
+        if held.is_empty() {
+            self.rx.extend_from_slice(&bytes[read..]);
+        } else {
+            held.drain(..read);
+            self.rx = held;
         }
         Ok(events)
     }
@@ -843,6 +920,7 @@ impl Mux {
                     s.awaiting_since = None;
                     s.unreturned -= returned;
                     s.send_credit += returned + granted;
+                    self.ready.update(stream.0, s);
                 }
             }
             Frame::Fin { stream } => {
@@ -887,6 +965,7 @@ impl Mux {
                 self.closing = Some(code);
                 self.goaway_sent = true; // nothing more to send
                 self.streams.clear();
+                self.ready.clear();
                 self.control.clear();
                 events.push(MuxEvent::GoAway { code });
             }
@@ -1002,13 +1081,8 @@ impl Mux {
 
     fn next_stream_frame(&mut self, class: PriorityClass, now: Millis) -> Option<(Outgoing, bool)> {
         let slot = class as usize;
-        let after = self.cursor[slot];
-        let pick = self
-            .streams
-            .range((Bound::Excluded(after), Bound::Unbounded))
-            .chain(self.streams.range(..=after))
-            .find(|(_, s)| s.class == class && s.ready())
-            .map(|(id, _)| *id)?;
+        debug_assert!(self.ready.matches(&self.streams));
+        let pick = self.ready.next(class, self.cursor[slot])?;
         self.cursor[slot] = pick;
         let s = self.streams.get_mut(&pick)?;
         let stream = StreamId(pick);
@@ -1036,11 +1110,18 @@ impl Mux {
             let in_front = n.min(front.len());
             let encoded = encode_data(stream, &[&front[..in_front], &back[..n - in_front]]);
             s.out.drain(..n);
+            // A stream can stay open and quiet for days: it does not keep the
+            // room its largest burst took.
+            if s.out.is_empty() && s.out.capacity() > self.send_chunk {
+                s.out = VecDeque::new();
+            }
             s.send_credit -= n as u64;
             s.unreturned += n as u64;
+            self.ready.update(pick, s);
             return Some((Outgoing::Data { stream, encoded }, call));
         }
         s.fin_sent = true;
+        self.ready.update(pick, s);
         if s.done() {
             self.retire(stream);
         }
@@ -1081,7 +1162,7 @@ impl Mux {
     /// Whether a frame can go ahead of a probe. Stream bytes waiting for
     /// credit cannot enter the transport until the peer releases credit.
     fn has_outbound(&self) -> bool {
-        !self.control.is_empty() || self.streams.values().any(Stream::ready)
+        !self.control.is_empty() || !self.ready.is_empty()
     }
 
     /// Bytes in the pipe that can delay a probe on transports without
@@ -1785,6 +1866,57 @@ mod tests {
         );
     }
 
+    /// However the bytes are cut into reads, the events are those of one
+    /// frame per read, and only an unfinished frame is kept.
+    #[test]
+    fn any_split_of_the_bytes_gives_the_same_events() {
+        let (mut c, mut h) = pair();
+        let a = c.open_stream(PriorityClass::Interactive, "a").unwrap();
+        let b = c.open_stream(PriorityClass::Bulk, "b").unwrap();
+        c.send(a, b"typed").unwrap();
+        c.send(b, &[7; 40]).unwrap();
+        c.finish(b).unwrap();
+        c.send_control(vec![0xa0]).unwrap();
+        let frames: Vec<_> = std::iter::from_fn(|| c.poll_transmit(Millis(1))).collect();
+        assert_eq!(frames.len(), 6);
+        let expected: Vec<_> = frames
+            .iter()
+            .flat_map(|f| h.receive(f, Millis(1)).unwrap())
+            .collect();
+        let bytes = frames.concat();
+        for first in 0..=bytes.len() {
+            for second in first..=bytes.len() {
+                let mut h = Mux::new(MuxRole::Host, Millis(0));
+                let mut events = Vec::new();
+                for read in [&bytes[..first], &bytes[first..second], &bytes[second..]] {
+                    events.extend(h.receive(read, Millis(1)).unwrap());
+                }
+                assert_eq!(events, expected, "split at {first} and {second}");
+                assert!(h.rx.is_empty());
+            }
+        }
+        let mut h = Mux::new(MuxRole::Host, Millis(0));
+        h.receive(&bytes[..frames[0].len() + 3], Millis(1)).unwrap();
+        assert_eq!(h.rx, frames[1][..3]);
+    }
+
+    /// A bad frame closes the connection there: frames before it in the same
+    /// read were handled, those after it never are.
+    #[test]
+    fn a_bad_frame_stops_the_read_it_is_in() {
+        let mut h = Mux::new(MuxRole::Host, Millis(0));
+        let mut bytes = open(1);
+        bytes.extend_from_slice(&[0, 0, 0, 1, 9, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&open(3));
+        assert_eq!(
+            h.receive(&bytes, Millis(0)),
+            Err(MuxError::code(ErrorCode::ProtocolError))
+        );
+        assert_eq!(h.highest_peer_id, 1);
+        assert_eq!(h.receive(&open(3), Millis(0)), Ok(vec![]));
+        assert_eq!(h.highest_peer_id, 1);
+    }
+
     /// The send queue is a ring: a chunk that runs over its end goes out as
     /// one frame with the bytes in order.
     #[test]
@@ -1815,5 +1947,108 @@ mod tests {
         assert!(wrapped);
         assert_eq!(received, sent[..received.len()]);
         assert_eq!(received.len() + c.queued(id).unwrap(), sent.len());
+    }
+
+    #[test]
+    fn a_quiet_stream_gives_back_the_room_of_a_burst() {
+        let (mut c, mut h) = pair();
+        let id = c.open_stream(PriorityClass::Bulk, "file").unwrap();
+        c.send(id, &vec![7; INITIAL_CREDIT as usize]).unwrap();
+        assert!(c.streams[&id.0].out.capacity() >= INITIAL_CREDIT as usize);
+        pump(&mut c, &mut h, Millis(1));
+        assert_eq!(c.queued(id), Some(0));
+        assert_eq!(c.streams[&id.0].out.capacity(), 0);
+        // Small messages keep their room, so typing does not allocate it anew.
+        c.send(id, b"typed").unwrap();
+        pump(&mut c, &mut h, Millis(1));
+        assert!(c.streams[&id.0].out.capacity() >= 5);
+    }
+
+    /// Every step of a long random run picks the stream a look at all of
+    /// them would pick: the next ready one after the last, interactive first.
+    #[test]
+    fn the_ready_list_picks_what_a_scan_of_the_streams_picks() {
+        use rand_chacha::rand_core::{Rng, SeedableRng};
+        use std::ops::Bound;
+
+        fn scan(mux: &Mux) -> Option<u32> {
+            [PriorityClass::Interactive, PriorityClass::Bulk]
+                .into_iter()
+                .find_map(|class| {
+                    let after = mux.cursor[class as usize];
+                    mux.streams
+                        .range((Bound::Excluded(after), Bound::Unbounded))
+                        .chain(mux.streams.range(..=after))
+                        .find(|(_, s)| s.class == class && s.ready())
+                        .map(|(id, _)| *id)
+                })
+        }
+
+        let (mut picked, mut out_of_credit) = (0, 0);
+        for seed in 0..8 {
+            let mut rng = rand_chacha::ChaCha20Rng::from_seed([seed; 32]);
+            let mut pick = |n: u32| rng.next_u32() % n;
+            let (mut c, mut h) = pair();
+            for step in 0..4_000 {
+                let now = Millis(step);
+                let ids: Vec<u32> = c.streams.keys().copied().collect();
+                let id = match ids.len() {
+                    0 => StreamId(1),
+                    n => StreamId(ids[pick(n as u32) as usize]),
+                };
+                match pick(40) {
+                    0..=3 if ids.len() < 40 => {
+                        let class =
+                            [PriorityClass::Interactive, PriorityClass::Bulk][pick(2) as usize];
+                        let _ = c.open_stream(class, "x");
+                    }
+                    4..=12 => {
+                        let _ = c.send(id, &vec![1; pick(120_000) as usize]);
+                    }
+                    13 => {
+                        let _ = c.finish(id);
+                    }
+                    14 => {
+                        let _ = c.reset(id, ErrorCode::Cancelled);
+                    }
+                    15 => {
+                        let _ = h.reset(id, ErrorCode::Cancelled);
+                    }
+                    16 => {
+                        let _ = h.finish(id);
+                    }
+                    17..=19 => h.release_at(id, 100_000, now),
+                    20..=22 => {
+                        pump(&mut h, &mut c, now);
+                    }
+                    _ => {
+                        let expected = scan(&c).filter(|_| c.control.is_empty());
+                        let frame = c.poll_transmit(now);
+                        if let Some(expected) = expected {
+                            let bytes = frame.as_ref().unwrap();
+                            let (frame, _) = decode_frame(bytes).unwrap().unwrap();
+                            assert_eq!(frame.stream().0, expected);
+                            picked += 1;
+                        }
+                        if let Some(bytes) = frame {
+                            h.receive(&bytes, now).unwrap();
+                        }
+                    }
+                }
+                out_of_credit += c
+                    .streams
+                    .values()
+                    .filter(|s| !s.out.is_empty() && s.send_credit == 0)
+                    .count();
+                assert!(c.ready.matches(&c.streams));
+                assert!(h.ready.matches(&h.streams));
+            }
+            c.close(ErrorCode::NoError);
+            assert!(c.ready.is_empty());
+        }
+        assert!(
+            picked > 1_000 && out_of_credit > 0,
+            "{picked} {out_of_credit}"
+        );
     }
 }
