@@ -581,7 +581,11 @@ async fn current_dials_expose_the_role_of_the_authenticated_grant() {
     use mousse_net_core::grants::Role;
 
     let host = TestHost::start(new_signer()).await;
-    for (role, can_punch) in [(Role::new("view").unwrap(), false), (Role::owner(), true)] {
+    for role in [
+        Role::new("view").unwrap(),
+        Role::new("work").unwrap(),
+        Role::owner(),
+    ] {
         let signer = new_signer();
         host.host
             .add_grant_as(
@@ -607,7 +611,8 @@ async fn current_dials_expose_the_role_of_the_authenticated_grant() {
         assert_eq!(accepted.granted_role(), None);
         assert_eq!(dialled.minor(), Some(VersionSupport::LOCAL.minor));
         assert_eq!(dialled.granted_role(), Some(role));
-        assert_eq!(dialled.can_punch(), Some(can_punch));
+        // Any role may ask for Direct QUIC: the host decides by the ways.
+        assert_eq!(dialled.can_punch(), Some(true));
     }
     host.stop().await;
 }
