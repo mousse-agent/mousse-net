@@ -60,7 +60,7 @@ const ENDED_MIN_MINOR: u64 = 7;
 /// How long a device that was refused as not paired any more is still
 /// known here: should it have stopped before it wrote that down, it hears
 /// it again.
-const KEPT_ONCE_TOLD_SECS: u64 = 86_400;
+pub(super) const KEPT_ONCE_TOLD_SECS: u64 = 86_400;
 
 /// How long an app has to add this computer at the device it let in here.
 const ADD_COMPLETES: Duration = Duration::from_secs(120);
@@ -437,7 +437,9 @@ async fn say(shared: &Shared, pin: &IdentityPublicKey, end: &EndName, conn: &Con
         Ok(Some(answer)) if answer == empty() => Answer::Knows,
         Ok(Some(_)) => Answer::None,
         _ => match tokio::time::timeout(CLOSE_WAIT, conn.closed()).await {
-            Ok(CloseReason::Peer(ErrorCode::NotPaired | ErrorCode::SignedOut)) => Answer::Knows,
+            Ok(CloseReason::Peer(
+                ErrorCode::NotPaired | ErrorCode::SignedOut | ErrorCode::KeptOut,
+            )) => Answer::Knows,
             Ok(CloseReason::Peer(ErrorCode::GrantRevoked)) => Answer::CutOff,
             _ => Answer::None,
         },
@@ -664,7 +666,7 @@ fn put_off(shared: &Shared, pin: &IdentityPublicKey, said: &Said) -> bool {
 pub(super) fn over(e: &NetError) -> Option<ErrorCode> {
     match e {
         NetError::Closed(CloseReason::Peer(
-            code @ (ErrorCode::NotPaired | ErrorCode::SignedOut),
+            code @ (ErrorCode::NotPaired | ErrorCode::SignedOut | ErrorCode::KeptOut),
         )) => Some(*code),
         _ => None,
     }
@@ -793,6 +795,8 @@ fn note_pairing_told(shared: &Shared, identity: &str, end: &EndName) {
 /// `identity` called and was refused with `code`, which was about the end
 /// `end`.
 ///
+/// - Blocked here, and named by the account: it knows that it is out, which
+///   says that its pairing ended as well.
 /// - Not paired any more: it knows of that end now, and it is there to be
 ///   called. An end since is still to be told.
 /// - Refused although this computer has it: it may have ended the pairing
@@ -806,6 +810,15 @@ pub(super) fn refused(
 ) {
     let held = (code == ErrorCode::SignedOut) && crate::peer::crash_point("refusal-heard");
     let _done = crate::peer::HoldDone::new("refusal-heard", held);
+    if code == ErrorCode::KeptOut {
+        let of = hex(identity.as_bytes());
+        let told = shared
+            .peers()
+            .locked(|held| held.block_told(&of, crate::peer::now_secs()));
+        if let Err(e) = told {
+            applog::line(format!("keeping that a device was told failed: {e}"));
+        }
+    }
     let Some(record) = shared.record(&identity) else {
         return;
     };
@@ -814,7 +827,7 @@ pub(super) fn refused(
     // computer is on none any more says as much.
     let told = |e: &EndedLink| match code {
         ErrorCode::SignedOut => true,
-        ErrorCode::NotPaired => e.membership.is_none(),
+        ErrorCode::NotPaired | ErrorCode::KeptOut => e.membership.is_none(),
         _ => false,
     };
     // Must-fail control (tests only): whatever ended since counts as told.

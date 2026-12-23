@@ -118,15 +118,25 @@ impl Peers {
     ) -> Result<Vec<PeerStateRecord>, PeerStateError> {
         let (mut records, saved) = held.settled(&self.host.link_sources())?;
         // A block goes only once the pairing that lifts it is saved.
+        let mut unblocked = false;
         for record in records.iter_mut().filter(|r| r.lift_block && saved.is_ok()) {
             let lifted = identity_from_hex(&record.identity)
                 .and_then(|pin| self.host.undeny(&pin))
                 .map_err(PeerStateError::from)
                 .and_then(|_| held.block_lifted(&record.identity));
             match lifted {
-                Ok(()) => record.lift_block = false,
+                Ok(()) => {
+                    record.lift_block = false;
+                    unblocked = true;
+                }
                 Err(e) => applog::line(format!("lifting an old block failed: {e}")),
             }
+        }
+        // The account may link that device again: said in the same answer.
+        if unblocked {
+            let (again, saved) = held.settled(&self.host.link_sources())?;
+            self.mirror(&again);
+            return saved.map(|()| again);
         }
         // Also when they could not be saved: what links a device ended
         // whatever the file says.
@@ -195,6 +205,10 @@ impl Peers {
             }
             if let Some(ended) = &record.ended {
                 links.ended.insert(pin, ended.end());
+                let pairing = ended.can_dial || ended.grant.is_some();
+                if pairing && ended.told_at.is_none() && !ended.pairing_told {
+                    links.untold.insert(pin);
+                }
             }
             let ways = record.enforced_ways();
             if ways.is_some() {

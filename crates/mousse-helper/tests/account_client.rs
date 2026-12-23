@@ -364,9 +364,9 @@ fn an_account_phone_waits_for_allow_on_the_computer() {
 }
 
 /// A phone the owner blocked on the computer is refused there
-/// (`not_authorized`), and its relay does not put it through.
+/// (`kept_out`), and hears the same through its relay.
 #[test]
-fn an_account_phone_the_owner_blocked_is_not_authorized() {
+fn an_account_phone_the_owner_blocked_hears_that_it_is_out() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-client-block");
     let mut app = computer(&fleet, &end, false);
@@ -376,9 +376,9 @@ fn an_account_phone_the_owner_blocked_is_not_authorized() {
     let access = phone.access(&desk);
     answer(&mut app, &phone.identity, false);
     let refused = phone.dial_direct(&route, desk).err();
-    assert_eq!(refused, Some(DialError::NotAuthorized));
-    assert_eq!(refused.unwrap().word(), "not_authorized");
-    assert_eq!(phone.dial(&access).err(), Some(DialError::RelayRefused));
+    assert_eq!(refused, Some(DialError::KeptOut));
+    assert_eq!(refused.unwrap().word(), "kept_out");
+    assert_eq!(phone.dial(&access).err(), Some(DialError::KeptOut));
 }
 
 /// The other ways an allowed phone fails to dial, each its own outcome:

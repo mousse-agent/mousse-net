@@ -275,11 +275,11 @@ fn a_phone_reaches_a_computer_that_stopped_before_the_relay_got_its_block() {
     );
 }
 
-/// A waiting phone that is blocked, or that leaves the account, loses its
-/// relay entry: the relay no longer puts it through. The other waiting
-/// phone keeps its entry.
+/// A waiting phone that is blocked hears so through the relay. One that
+/// leaves the account loses its relay entry: the relay no longer puts it
+/// through. The other waiting phone keeps its entry.
 #[test]
-fn a_blocked_or_departed_waiting_phone_loses_its_relay_entry() {
+fn a_blocked_waiting_phone_hears_so_and_a_departed_one_loses_its_relay_entry() {
     let fleet = Fleet::start(1);
     let end = Endpoint::init("account-pending-gone");
     let mut app = computer(&fleet, &end);
@@ -300,7 +300,7 @@ fn a_blocked_or_departed_waiting_phone_loses_its_relay_entry() {
         "approval.answer",
         json!({"request": asked["request"], "yes": false, "deny": true}),
     );
-    blocked.until_dial("the blocked phone's entry goes", Err("relay_refused"));
+    blocked.until_dial("the blocked phone hears it", Err("kept_out"));
 
     fleet.plus.unlink_endpoint(leaving.device.endpoint);
     leaving.until_dial("the departed phone's entry goes", Err("relay_refused"));

@@ -1560,6 +1560,9 @@ fn dial_ended(
                 account.note_left(&shared.engine, pin, endpoint);
             }
         }
+        if code == mousse_net_core::ErrorCode::KeptOut {
+            failures::note_kept_out(shared, pin, (record.peer_gen, record.grant), e);
+        }
         // Must-fail control (tests only): this side keeps its half.
         if !cfg!(mousse_control = "end-not-heard") {
             ending::heard(
@@ -2002,7 +2005,7 @@ fn refused(e: &NetError, shared: &Shared, pin: &IdentityPublicKey) -> bool {
     // change when the other computer becomes ready.
     matches!(
         crate::peer::reason_of(e).as_str(),
-        "not_authorized" | "grant_revoked" | "not_paired" | "signed_out"
+        "not_authorized" | "grant_revoked" | "not_paired" | "signed_out" | "kept_out"
     ) && !account_link(shared, pin)
 }
 

@@ -1251,6 +1251,29 @@ fn taken_off_callers(shared: &Shared) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// The caller key fingerprints of the blocked devices that the account names
+/// and that may not know yet that they are out: a call through a relay still
+/// reaches this computer, to hear so there. For a while after that too, for
+/// one that stopped before it wrote it down.
+fn kept_out_callers(shared: &Shared) -> Vec<[u8; 32]> {
+    // Must-fail control (tests only): away from home it never hears.
+    if cfg!(mousse_control = "kept-out-caller-unlisted") {
+        return Vec::new();
+    }
+    let Some(account) = shared.engine.account() else {
+        return Vec::new();
+    };
+    let knows = |pin: &IdentityPublicKey| {
+        let told = shared.record(pin).and_then(|r| r.block_told_at);
+        told.is_some_and(|t| t.saturating_add(super::ending::KEPT_ONCE_TOLD_SECS) <= now())
+    };
+    let out = shared.host.kept_out();
+    out.iter()
+        .filter(|pin| !knows(pin))
+        .filter_map(|pin| account.caller_fingerprint(pin))
+        .collect()
+}
+
 /// The caller key fingerprints of [`ended_grants`].
 fn ended_callers(shared: &Shared) -> Vec<[u8; 32]> {
     let ended = ended_grants(shared);
@@ -1324,6 +1347,7 @@ fn compute_allow(shared: &Shared) -> AllowSet {
                 ended_callers(shared),
                 taken_off_callers(shared),
                 pending_callers(shared),
+                kept_out_callers(shared),
                 guard(&shared.relay.answered).clone(),
             ]
             .concat(),
@@ -1806,7 +1830,8 @@ fn peer_entry(shared: &Shared, pin: &IdentityPublicKey) -> Result<PeerRelay, Str
     }
     // A removal drops the entry after it wrote the device's end down, so
     // work still under way must not make it anew.
-    if !shared.record(pin).is_some_and(|r| r.is_listed()) {
+    let dialled = |r: &PeerStateRecord| r.is_listed() || r.keeps_out();
+    if !shared.record(pin).as_ref().is_some_and(dialled) {
         return Err("this device is not linked any more".into());
     }
     let entry = PeerRelay {
@@ -2443,9 +2468,8 @@ pub async fn setup_leg(
 
 /// Whether `e`, from a relayed pipe that passed step 1, is the pinned
 /// host's own refusal of this device: a `GOAWAY` inside the peer TLS that
-/// says `NOT_AUTHORIZED`, `GRANT_REVOKED`, `NOT_PAIRED`, `SIGNED_OUT` or
-/// `UNSUPPORTED_VERSION`, or a
-/// version refusal at `HELLO`. No other address or route changes it.
+/// says `NOT_AUTHORIZED`, `GRANT_REVOKED`, `NOT_PAIRED`, `SIGNED_OUT`,
+/// `KEPT_OUT` or `UNSUPPORTED_VERSION`, or a version refusal at `HELLO`. No other address or route changes it.
 /// Another major version's ALPN is not one: it came before step 1, from
 /// whatever answered at that address
 /// ([`mousse_net_io::caller::refused_at_alpn`]).
@@ -2462,6 +2486,7 @@ pub fn host_refused(e: &NetError) -> bool {
                 | ErrorCode::GrantRevoked
                 | ErrorCode::NotPaired
                 | ErrorCode::SignedOut
+                | ErrorCode::KeptOut
                 | ErrorCode::UnsupportedVersion
         ))
     )

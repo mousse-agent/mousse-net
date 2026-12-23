@@ -363,12 +363,18 @@ impl ConnectionGate {
         }
     }
 
-    /// The code that refuses a peer with no grant: `AWAITING_APPROVAL` for
-    /// an account phone waiting for Allow, `ROUTE_NOT_ALLOWED` for one whose
-    /// grant does not allow this way, else `NOT_AUTHORIZED`.
+    /// The code that refuses a peer with no grant: `ROUTE_NOT_ALLOWED` for
+    /// one whose grant does not allow this way, what is said of an earlier
+    /// link ([`ConnectionGate::set_unlinked`]), `AWAITING_APPROVAL` for an
+    /// account phone waiting for Allow, else `NOT_AUTHORIZED`.
     fn refusal(&self) -> ErrorCode {
+        // Must-fail control (tests only): waiting for Allow hides that the
+        // pairing ended.
+        let first = !cfg!(mousse_control = "waiting-hides-end");
         if self.off_route.is_some() {
             ErrorCode::RouteNotAllowed
+        } else if let Some(code) = self.unlinked.filter(|_| first) {
+            code
         } else if self.allowed_meanwhile {
             ErrorCode::Cancelled
         } else if self.awaiting_approval {
@@ -379,8 +385,8 @@ impl ConnectionGate {
     }
 
     /// What a peer whose link with this device ended is told if it is
-    /// refused (`NOT_PAIRED` or `SIGNED_OUT`); `None` leaves
-    /// `NOT_AUTHORIZED`. Call it when the connection registers and right
+    /// refused (`NOT_PAIRED`, `SIGNED_OUT` or `KEPT_OUT`), also when it waits
+    /// for Allow; `None` leaves what it would hear otherwise. Call it when the connection registers and right
     /// before [`ConnectionGate::check`] or [`ConnectionGate::on_timeout`].
     pub fn set_unlinked(&mut self, code: Option<ErrorCode>) {
         self.unlinked = code;

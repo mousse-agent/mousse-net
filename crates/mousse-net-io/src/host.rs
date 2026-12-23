@@ -911,9 +911,15 @@ where
     /// `NOT_PAIRED`, or `SIGNED_OUT` when the account linked it and this
     /// computer is on none now. `None` leaves `NOT_AUTHORIZED`: for a
     /// device never linked, while something links it, and while this computer
-    /// serves nobody or read no records yet. A blocked device hears it only
-    /// while the end is kept to be told: it may have ended the pairing as
-    /// well, and then neither side has another way to tell the other.
+    /// serves nobody or read no records yet.
+    ///
+    /// One the account names that waits for the owner's Allow hears first
+    /// that its pairing ended, and `AWAITING_APPROVAL` once it knows. A
+    /// blocked one that the account names hears `KEPT_OUT`: the account
+    /// goes on linking the two on its side. Any other blocked device hears
+    /// of an end only while that is kept to be told: it may have ended the
+    /// pairing as well, and then neither side has another way to tell the
+    /// other.
     fn unlinked(&self, peer: &IdentityPublicKey) -> Option<ErrorCode> {
         // Must-fail control (tests only): a removed device is told only
         // that it is not let in, and keeps its side.
@@ -925,6 +931,25 @@ where
             return None;
         }
         let links = &self.links.as_ref()?.devices;
+        // This computer is pairing with it: nothing of this is true for
+        // long, so it calls again. Must-fail control (tests only): it is
+        // told anyway.
+        let say = |code| {
+            let pairing = self.pairing_with.contains_key(peer);
+            if pairing && !cfg!(mousse_control = "removed-while-pairing") {
+                return Some(ErrorCode::InternalError);
+            }
+            Some(code)
+        };
+        let named = self.grants.account_members();
+        // Must-fail control (tests only): it is only not let in, and lists
+        // this computer for good.
+        if self.grants.is_denied(peer)
+            && named.is_some_and(|m| m.contains(peer))
+            && !cfg!(mousse_control = "kept-out-not-told")
+        {
+            return say(ErrorCode::KeptOut);
+        }
         // Must-fail controls (tests only): ends that cross with a block are
         // never settled; a device that is only blocked reads as removed.
         let tells = links.ended.contains_key(peer) && !cfg!(mousse_control = "crossed-ends-wait");
@@ -937,8 +962,11 @@ where
         let linked = links.linked.contains(peer) && !cfg!(mousse_control = "one-way-off-ends-link");
         // Must-fail control (tests only): a grant the records do not name
         // yet is not looked at.
-        let granted =
-            self.grants.holds_any(peer) && !cfg!(mousse_control = "removed-despite-grant");
+        let granted = if links.untold.contains(peer) {
+            self.grants.holds_grant(peer)
+        } else {
+            self.grants.holds_any(peer)
+        } && !cfg!(mousse_control = "removed-despite-grant");
         if linked || granted {
             return None;
         }
@@ -961,12 +989,7 @@ where
         } else {
             return None;
         };
-        // This computer is pairing with it: neither is true for long, so it
-        // calls again. Must-fail control (tests only): it is told anyway.
-        if self.pairing_with.contains_key(peer) && !cfg!(mousse_control = "removed-while-pairing") {
-            return Some(ErrorCode::InternalError);
-        }
-        Some(code)
+        say(code)
     }
 
     /// [`Inner::unlinked`] for `peer` on `conn`, and the end that says: what
@@ -3089,6 +3112,18 @@ where
         inner.persist()
     }
 
+    /// The blocked devices that the account names: each is told so when it
+    /// calls (`KEPT_OUT`).
+    pub fn kept_out(&self) -> Vec<IdentityPublicKey> {
+        let inner = lock(&self.shared);
+        let named = |d: &IdentityPublicKey| {
+            let members = inner.grants.account_members();
+            members.is_some_and(|m| m.contains(d))
+        };
+        let denied = inner.grants.denials().map(|d| d.identity);
+        denied.filter(named).collect()
+    }
+
     /// Listed client apps of this computer's account waiting for the
     /// owner's Allow here (docs/account-trust-design.md §15).
     pub fn account_pending(&self) -> Vec<PendingAccount> {
@@ -3784,7 +3819,7 @@ fn seen(grant: &Grant) -> GrantSeen {
 fn refuses_device(code: ErrorCode) -> bool {
     matches!(
         code,
-        ErrorCode::NotAuthorized | ErrorCode::NotPaired | ErrorCode::SignedOut
+        ErrorCode::NotAuthorized | ErrorCode::NotPaired | ErrorCode::SignedOut | ErrorCode::KeptOut
     )
 }
 
@@ -3799,6 +3834,8 @@ pub struct DeviceLinks {
     pub account_over: HashSet<IdentityPublicKey>,
     /// The ends they are still to be told of.
     pub ended: HashMap<IdentityPublicKey, EndName>,
+    /// Those of `ended` whose pairing ended and that did not hear so yet.
+    pub untold: HashSet<IdentityPublicKey>,
 }
 
 #[derive(Default)]
@@ -3838,12 +3875,19 @@ impl<F: CodeExchangeFactory> HostRole<F> {
         // A computer of the account dialing with no grant ("Your
         // devices" Connect) asks the owner, as a listed phone does; a
         // device already waiting that dials again re-opens its card
-        // (rate-limited in the table).
+        // (rate-limited in the table). One that is still to hear that its
+        // pairing ended hears that first, and asks when it calls again.
+        // Must-fail control (tests only): the owner is asked about it at once.
         let now = self.shared.clock.now();
-        if inner.grants.request_account(&peer, now) {
-            inner.bump_grants();
-        } else if let Some(p) = inner.grants.note_account_ask(&peer, now) {
-            let _ = inner.account_asks.send(p);
+        let untold = |l: &Links| l.devices.untold.contains(&peer);
+        let hears_first =
+            inner.links.as_ref().is_some_and(untold) && !cfg!(mousse_control = "untold-end-asks");
+        if !hears_first {
+            if inner.grants.request_account(&peer, now) {
+                inner.bump_grants();
+            } else if let Some(p) = inner.grants.note_account_ask(&peer, now) {
+                let _ = inner.account_asks.send(p);
+            }
         }
         // A granted device on a way its grant does not allow may still
         // be pairing again, while an invitation of that way is open.
@@ -4378,7 +4422,7 @@ mod tests {
             linked: HashSet::new(),
             pairing_over: [removed, both].into(),
             account_over: [left, both].into(),
-            ended: HashMap::new(),
+            ..DeviceLinks::default()
         };
         host.set_links(links.clone());
         assert_eq!(told(&removed), Some(ErrorCode::NotPaired));

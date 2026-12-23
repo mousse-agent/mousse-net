@@ -1032,6 +1032,10 @@ fn describe_close(reason: &CloseReason) -> String {
             "the host signed out of the Mousse ID: sign in there, or pair the two (SIGNED_OUT)"
                 .into()
         }
+        Some(ErrorCode::KeptOut) => {
+            "the host keeps this device out: pair the two again, or lift the block there (KEPT_OUT)"
+                .into()
+        }
         Some(ErrorCode::NotAuthorized) => {
             "the host does not know this device (NOT_AUTHORIZED)".into()
         }

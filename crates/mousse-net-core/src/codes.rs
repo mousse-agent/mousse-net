@@ -61,11 +61,17 @@ pub enum ErrorCode {
     /// [`ErrorCode::NotPaired`], and this device is on no account either:
     /// the caller drops what the account's list says of it too.
     SignedOut = 21,
+    /// Step 2: the owner of this device blocked the caller, which its
+    /// account names as another device of the same person. The caller drops
+    /// its half of a pairing, and does not show this device while it stays
+    /// so. A device the account does not name hears
+    /// [`ErrorCode::NotAuthorized`].
+    KeptOut = 22,
 }
 
 impl ErrorCode {
     /// All codes, in numeric order.
-    pub const ALL: [ErrorCode; 22] = [
+    pub const ALL: [ErrorCode; 23] = [
         ErrorCode::NoError,
         ErrorCode::ProtocolError,
         ErrorCode::FrameTooLarge,
@@ -88,6 +94,7 @@ impl ErrorCode {
         ErrorCode::RouteNotAllowed,
         ErrorCode::NotPaired,
         ErrorCode::SignedOut,
+        ErrorCode::KeptOut,
     ];
 
     /// The numeric wire value.
@@ -126,6 +133,7 @@ impl ErrorCode {
             ErrorCode::RouteNotAllowed => "route_not_allowed",
             ErrorCode::NotPaired => "not_paired",
             ErrorCode::SignedOut => "signed_out",
+            ErrorCode::KeptOut => "kept_out",
         }
     }
 }
@@ -143,6 +151,6 @@ mod tests {
             assert_eq!(usize::from(code.as_u16()), index);
             assert_eq!(ErrorCode::from_u16(code.as_u16()), Some(*code));
         }
-        assert_eq!(ErrorCode::from_u16(22), None);
+        assert_eq!(ErrorCode::from_u16(23), None);
     }
 }

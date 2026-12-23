@@ -20,10 +20,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::route_select::Way;
-use mousse_net_io::peer_state::{PeerStateRecord, RouteError, PIN_MISMATCH};
+use mousse_net_io::peer_state::{PeerStateRecord, RouteError, KEPT_OUT, PIN_MISMATCH};
 use mousse_net_io::pipe::LocalRoute;
-use mousse_net_io::store::hex;
+use mousse_net_io::store::{hex, short_id};
 use mousse_net_io::{NetError, RouteFailed};
+use serde_json::json;
 
 use super::paths::{self, DialEnd, Failure, QUIC_ROUTE};
 use super::relay::RelayFailed;
@@ -298,6 +299,57 @@ pub(super) fn note_refused(
         Ok(true) => paths::device_changed(shared, pin),
         Ok(false) => {}
         Err(e) => applog::line(format!("keeping a refusal failed: {e}")),
+    }
+}
+
+/// `pin` answered with `e` that its owner keeps this computer out, on a dial
+/// that started when the record said `seen`. What only the Mousse ID links is
+/// no device here from now on; a pairing ends besides ([`ending::heard`]).
+pub(super) fn note_kept_out(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+    seen: super::ending::Seen,
+    e: &NetError,
+) {
+    let identity = hex(pin.as_bytes());
+    let error = RouteError {
+        code: crate::peer::reason_of(e),
+        reason: crate::peer::describe(e),
+        at: crate::peer::now_secs(),
+        key_fp: None,
+    };
+    let name = shared.record(pin).map(|r| r.shown_name().to_owned());
+    let noted = shared
+        .peers()
+        .locked(|held| held.note_kept_out(&identity, seen, error));
+    match noted {
+        Ok(true) => {
+            applog::line(format!("{} keeps this computer out", short_id(pin)));
+            shared.event(json!({
+                "ev": "peer.ended",
+                "identity": identity,
+                "name": name.unwrap_or_default(),
+                "by": "device",
+                "why": KEPT_OUT,
+            }));
+            paths::device_changed(shared, pin);
+        }
+        Ok(false) => {}
+        Err(e) => applog::line(format!("keeping a refusal failed: {e}")),
+    }
+}
+
+/// `pin` uses this computer: if it kept it out, that is over, and it is
+/// listed again.
+pub(super) fn takes_again(shared: &Shared, pin: &IdentityPublicKey) {
+    if !shared.record(pin).is_some_and(|r| r.keeps_out()) {
+        return;
+    }
+    let identity = hex(pin.as_bytes());
+    match shared.peers().locked(|held| held.takes_again(&identity)) {
+        Ok(true) => paths::device_changed(shared, pin),
+        Ok(false) => {}
+        Err(e) => applog::line(format!("clearing a refusal failed: {e}")),
     }
 }
 

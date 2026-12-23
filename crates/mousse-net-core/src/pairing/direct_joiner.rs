@@ -1245,7 +1245,9 @@ impl<F: CodeExchangeFactory> DirectJoinerPairing<F> {
         }
         // The host holds nothing for this device and has no invitation open.
         let code = code.map(|c| match c {
-            ErrorCode::NotPaired | ErrorCode::SignedOut => ErrorCode::InvitationInvalid,
+            ErrorCode::NotPaired | ErrorCode::SignedOut | ErrorCode::KeptOut => {
+                ErrorCode::InvitationInvalid
+            }
             c => c,
         });
         self.broken(code, false)

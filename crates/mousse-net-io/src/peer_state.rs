@@ -116,6 +116,10 @@ pub struct RouteError {
 /// The [`RouteError::code`] of a route where another device answered.
 pub const PIN_MISMATCH: &str = "pin_mismatch";
 
+/// The [`RouteError::code`] of a device whose owner blocked this computer
+/// there ([`PeerStateRecord::keeps_out`]).
+pub const KEPT_OUT: &str = "kept_out";
+
 /// What only the owner can settle about an `ssh` host's key.
 const HOST_KEY_CODES: [&str; 2] = ["host_key_unknown", "host_key_changed"];
 
@@ -408,6 +412,10 @@ pub struct PeerStateRecord {
     /// The device is blocked here (mirrors the host's denials).
     #[serde(default)]
     pub blocked: bool,
+    /// When the blocked device first called and was told that it is out
+    /// ([`PeerStateLock::block_told`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_told_at: Option<u64>,
     /// The device refused this computer. It stands until the device takes
     /// it again, or the two pair again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +472,7 @@ impl PeerStateRecord {
             receipts: Vec::new(),
             ways: WaySet::ALL,
             blocked: false,
+            block_told_at: None,
             refused: None,
             preferred: None,
             last_route: None,
@@ -622,10 +631,22 @@ impl PeerStateRecord {
             .is_some_and(|intent| intent.block || !self.account)
     }
 
-    /// Whether the device is one: linked, and not on its way out. Only
-    /// these are listed.
+    /// Whether the device is one: linked, not on its way out, and not one
+    /// that keeps this computer out. Only these are listed.
     pub fn is_listed(&self) -> bool {
-        self.is_linked() && !self.is_leaving()
+        self.is_linked() && !self.is_leaving() && !self.keeps_out()
+    }
+
+    /// Whether the owner blocked this computer there, and only the account
+    /// links the two: it is no device here. It is still dialled now and then,
+    /// and is one again once it takes this computer
+    /// ([`PeerStateLock::note_kept_out`]).
+    pub fn keeps_out(&self) -> bool {
+        let code = self.refused.as_ref().map(|r| r.code.as_str());
+        code == Some(KEPT_OUT)
+            && !self.is_paired()
+            // Must-fail control (tests only): it stays listed for good.
+            && !cfg!(mousse_control = "kept-out-stays-listed")
     }
 
     /// Whether this computer may dial the device at all.
@@ -736,6 +757,8 @@ impl PeerStateRecord {
             self.start_from_every_way();
         }
         self.note_pairing(invitation);
+        // Paired: that it kept this computer out is over.
+        self.refused = self.refused.take().filter(|r| r.code != KEPT_OUT);
         self.grant = Some(grant);
         self.ended = None;
         self.nothing_over();
@@ -813,7 +836,8 @@ impl PeerStateRecord {
         self.grant = None;
         self.role = None;
         self.paired_at = None;
-        self.refused = None;
+        // That the device keeps this computer out is about the account too.
+        self.refused = self.refused.take().filter(|r| r.code == KEPT_OUT);
         self.applied_ops.clear();
     }
 
@@ -2293,6 +2317,42 @@ impl PeerStateLock<'_> {
         Ok(now)
     }
 
+    /// Note that the device keeps this computer out, on a dial that started
+    /// when the record said `(peer_gen, grant)`: from now on it is not listed
+    /// while only the account links the two. Whether that took it off the
+    /// list now; a pairing that stands has to end for it first.
+    pub fn note_kept_out(
+        &self,
+        identity: &str,
+        (peer_gen, grant): (u64, Option<u64>),
+        error: RouteError,
+    ) -> Result<bool, PeerStateError> {
+        let mut now = false;
+        self.edit(identity, |record| {
+            let listed = record.is_listed();
+            if listed && record.account && (record.peer_gen, record.grant) == (peer_gen, grant) {
+                record.refused = Some(error);
+            }
+            now = listed && !record.is_listed();
+            Ok(())
+        })?;
+        Ok(now)
+    }
+
+    /// The device uses this computer again: it does not keep it out any
+    /// more. `false`: it did not.
+    pub fn takes_again(&self, identity: &str) -> Result<bool, PeerStateError> {
+        let mut now = false;
+        self.edit(identity, |record| {
+            now = record.keeps_out();
+            if now {
+                record.refused = None;
+            }
+            Ok(())
+        })?;
+        Ok(now)
+    }
+
     /// The owner trusted the key of the `ssh` route `route_id`, or of a
     /// host it stands for (`same_host`): what waited for that on any
     /// device's route is over. Returns the devices.
@@ -2371,6 +2431,7 @@ impl PeerStateLock<'_> {
         }
         for record in &mut peers {
             record.blocked = sources.denied.contains(&record.identity) && !record.lift_block;
+            record.block_told_at = record.block_told_at.filter(|_| record.blocked);
             let ending = record.unpair_intent.is_some();
             let linked = record.is_linked();
             let (was_paired, had) = (record.is_paired(), record.grant);
@@ -2528,6 +2589,21 @@ impl PeerStateLock<'_> {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// The blocked device called, and was told that it is out.
+    pub fn block_told(&self, identity: &str, now: u64) -> Result<(), PeerStateError> {
+        validate_identity(identity)?;
+        let mut peers = self.load()?;
+        // One blocked before it ever was a device has no record.
+        let known = peers.iter().any(|p| p.identity == identity);
+        let record = record_of(&mut peers, identity);
+        if record.block_told_at.is_some() || (known && !record.blocked) {
+            return Ok(());
+        }
+        record.blocked = true;
+        record.block_told_at = Some(now);
+        self.write(&peers)
     }
 
     /// The host let go of the block of a device that was paired again.

@@ -2335,6 +2335,7 @@ async fn conn_task(
         shared.engine.on_outbound(conn.clone());
     }
     let accept = async {
+        let mut used = false;
         while let Some(stream) = conn.accept_stream().await {
             opened.send_replace(true);
             if inbound {
@@ -2352,6 +2353,9 @@ async fn conn_task(
             }
             if inbound && stream.label() != ending::ENDED_LABEL {
                 shared.ending.add_done(conn.peer());
+                if !std::mem::replace(&mut used, true) {
+                    failures::takes_again(&shared, conn.peer());
+                }
             }
             if stream.label().starts_with(ENGINE_PREFIX) {
                 // The relay's engine streams, then Phase 4's.

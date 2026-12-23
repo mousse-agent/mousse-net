@@ -792,15 +792,92 @@ fn two_ends_at_once_settle_each_other_on_one_mousse_id() {
                 b.kill();
                 (a, b) = (start(0), start(1));
             }
-            // After a block the Mousse ID's own entry is back with the next
-            // start.
-            if restarted || !block {
-                until("linked again", || all_linked(&mut [&mut a, &mut b]));
-            }
+            until("linked again", || all_linked(&mut [&mut a, &mut b]));
             reach_directly(&mut a, &mut b);
             assert!(by_hand(&mut a) && by_hand(&mut b), "block: {block}");
         }
     }
+}
+
+/// Both computers blocked each other, and pair again by hand. The first list
+/// that has the pairing has the Mousse ID's link as well, on both sides,
+/// also while the servers are gone. So a removal right after it, with a block
+/// or not, is not undone, also after a restart.
+#[test]
+fn pairing_again_after_a_block_brings_the_mousse_id_link_back_at_once() {
+    for block in [false, true] {
+        let fleet = Fleet::start(1);
+        let desks = Desk::pair(if block { "gapb" } else { "gap" });
+        let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+        pair_apps(&mut a, &mut b);
+        pair_apps(&mut b, &mut a);
+        sign_in(&mut a, &fleet);
+        sign_in(&mut b, &fleet);
+        until("linked", || all_linked(&mut [&mut a, &mut b]));
+        reach_directly(&mut a, &mut b);
+        let (a_id, b_id) = (a.identity.clone(), b.identity.clone());
+        a.call("peer.unpair", json!({"identity": b_id, "block": true}));
+        b.call("peer.unpair", json!({"identity": a_id, "block": true}));
+        assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
+
+        // No list can come in between.
+        fleet.plus.refuse_all(Some("internal"));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        pair_apps(&mut a, &mut b);
+        pair_apps(&mut b, &mut a);
+        // Control `unblock-waits-for-list`.
+        assert!(all_linked(&mut [&mut a, &mut b]), "block: {block}");
+
+        a.call("peer.unpair", json!({"identity": b_id, "block": block}));
+        let by_hand = |app: &mut App| entries(app).iter().any(|(_, source)| source == "local");
+        for restarted in [false, true] {
+            if restarted {
+                a.kill();
+                b.kill();
+                (a, b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+            }
+            until("the pairing is over on both sides", || {
+                !by_hand(&mut a) && !by_hand(&mut b)
+            });
+            if block {
+                // Control `kept-out-not-told`.
+                until("gone on both sides", || {
+                    lists_nothing(&mut a) && lists_nothing(&mut b)
+                });
+            } else {
+                until("the Mousse ID links them", || {
+                    all_linked(&mut [&mut a, &mut b])
+                });
+            }
+        }
+    }
+}
+
+/// Two computers that only the Mousse ID links: one keeps the other out. The
+/// other one hears it and lists it no more, also after a restart, until the
+/// two pair again.
+#[test]
+fn a_computer_that_is_kept_out_lists_the_other_no_more() {
+    let fleet = Fleet::start(1);
+    let desks = Desk::pair("keptout");
+    let (mut a, mut b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    sign_in(&mut a, &fleet);
+    sign_in(&mut b, &fleet);
+    until("linked", || all_linked(&mut [&mut a, &mut b]));
+    reach_directly(&mut a, &mut b);
+    let b_id = b.identity.clone();
+    a.call("peer.unpair", json!({"identity": b_id, "block": true}));
+    // Controls `kept-out-not-told` and `kept-out-stays-listed`.
+    until("the other one drops it", || lists_nothing(&mut b));
+    a.kill();
+    b.kill();
+    (a, b) = (desks[0].start(&fleet), desks[1].start(&fleet));
+    assert!(lists_nothing(&mut a) && lists_nothing(&mut b));
+    // An invitation lifts the blocks of an earlier second.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    pair_apps(&mut a, &mut b);
+    pair_apps(&mut b, &mut a);
+    until("linked again", || all_linked(&mut [&mut a, &mut b]));
 }
 
 /// Journey: a computer that is paired by hand too is off, and this one may

@@ -457,6 +457,12 @@ pub fn validate_name(name: &str) -> Result<(), GrantError> {
     }
 }
 
+/// The role another computer of the account has here until the owner gives
+/// it another.
+fn automatic_role() -> Role {
+    Role::new("work").expect("valid role")
+}
+
 /// The committed grants one identity holds: at most one of each source.
 /// They never touch each other: each has its own id, role, expiry, owner,
 /// receipt and revision, and ends on its own.
@@ -524,10 +530,11 @@ pub struct GrantTable {
     account_members: Option<BTreeSet<IdentityPublicKey>>,
     /// Listed client apps waiting for Allow (rebuilt from each list).
     account_pending: BTreeMap<IdentityPublicKey, PendingAccount>,
-    /// Listed client apps denied here (rebuilt from each list, and kept
-    /// by a denial between lists): what a lifted denial makes pending
-    /// again at once.
-    account_blocked: BTreeMap<IdentityPublicKey, PendingAccount>,
+    /// Listed devices denied here (rebuilt from each list, and kept by a
+    /// denial between lists): what a lifted denial makes pending again at
+    /// once, or lets in again, for another computer the account lets in with
+    /// no Allow. That one has this device's own membership with it.
+    account_blocked: BTreeMap<IdentityPublicKey, (PendingAccount, Option<EndpointId>)>,
     /// Computers of the account's current list, by identity (rebuilt from
     /// each list). One is asked about only once it dials here from
     /// "Your devices" ([`GrantTable::request_account`]).
@@ -1028,23 +1035,27 @@ impl GrantTable {
         self.denials.entry(identity).or_insert(now);
         // An account phone blocked here asks again after an undeny.
         self.account_choices.remove(&identity);
-        let listed = self.account_pending.remove(&identity).or_else(|| {
+        let pending = self.account_pending.remove(&identity).map(|p| (p, None));
+        let listed = pending.or_else(|| {
             let g = &self.grants[&self.held(&identity).account?];
             match g.source {
                 GrantSource::Account {
                     account,
                     endpoint,
                     agreement,
-                    ..
-                } => Some(PendingAccount {
-                    identity,
-                    account,
-                    endpoint,
-                    agreement,
-                    platform: g.name.clone(),
-                    since: now,
-                    asked_at: now,
-                }),
+                    automatic,
+                } => Some((
+                    PendingAccount {
+                        identity,
+                        account,
+                        endpoint,
+                        agreement,
+                        platform: g.name.clone(),
+                        since: now,
+                        asked_at: now,
+                    },
+                    automatic,
+                )),
                 GrantSource::Local => None,
             }
         });
@@ -1061,9 +1072,10 @@ impl GrantTable {
         events
     }
 
-    /// Lift a local denial. Grants nothing by itself: an account device on
-    /// the current list that was blocked here is pending again at once
-    /// (asked anew; every account device needs one explicit Allow).
+    /// Lift a local denial. An account device on the current list that was
+    /// blocked here is as before the block, at once: another computer that
+    /// the account lets in with no Allow holds its account grant again, and
+    /// any other device is pending (asked anew).
     pub fn undeny(&mut self, identity: &IdentityPublicKey, now: UnixTime) -> bool {
         let lifted = self.denials.remove(identity).is_some();
         let listed = self.account_blocked.remove(identity);
@@ -1072,7 +1084,17 @@ impl GrantTable {
             // Must-fail control (tests only): asked only at the next list.
             return lifted;
         }
-        if let (Some(p), Some(_), true) = (listed, not_after, lifted) {
+        let Some((p, automatic)) = listed.filter(|_| lifted) else {
+            return lifted;
+        };
+        // Must-fail control (tests only): the account links it again only
+        // with the next list.
+        if let Some(local) = automatic.filter(|_| !cfg!(mousse_control = "unblock-waits-for-list"))
+        {
+            self.let_in_again(p, local, now);
+            return lifted;
+        }
+        if not_after.is_some() {
             if self.by_identity.contains_key(identity) {
                 return lifted;
             }
@@ -1088,12 +1110,52 @@ impl GrantTable {
         lifted
     }
 
+    /// The account's other computer `p` is not blocked any more: it holds the
+    /// account's grant as the current list gives it
+    /// ([`GrantTable::sync_account_with_computers`]), beside a pairing's.
+    /// `local`: this device's own membership.
+    fn let_in_again(&mut self, p: PendingAccount, local: EndpointId, now: UnixTime) {
+        let before = self
+            .account_let_in
+            .get(&p.identity)
+            .filter(|l| (l.account, l.endpoint, l.local) == (p.account, p.endpoint, local))
+            .map(|l| l.role.clone());
+        let admits = self.account_not_after.is_some_and(|t| now < t);
+        if !(admits || before.is_some()) || self.held(&p.identity).account.is_some() {
+            return;
+        }
+        let role = before.unwrap_or_else(automatic_role);
+        self.account_let_in.insert(
+            p.identity,
+            LetIn {
+                identity: p.identity,
+                account: p.account,
+                endpoint: p.endpoint,
+                local,
+                role: role.clone(),
+            },
+        );
+        let source = GrantSource::Account {
+            account: p.account,
+            endpoint: p.endpoint,
+            agreement: p.agreement,
+            automatic: Some(local),
+        };
+        let name = account_name(&p.platform);
+        self.insert_account_grant(p.identity, name, (role, WaySet::ALL), source, now);
+    }
+
+    /// Whether the identity holds a grant here, one still pairing and an
+    /// expired one included.
+    pub fn holds_grant(&self, identity: &IdentityPublicKey) -> bool {
+        self.by_identity.contains_key(identity)
+            || self.provisional_by_identity.contains_key(identity)
+    }
+
     /// Whether the identity holds any grant here, one still pairing and an
     /// expired one included, or waits for the owner's Allow.
     pub fn holds_any(&self, identity: &IdentityPublicKey) -> bool {
-        self.by_identity.contains_key(identity)
-            || self.provisional_by_identity.contains_key(identity)
-            || self.is_account_pending(identity)
+        self.holds_grant(identity) || self.is_account_pending(identity)
     }
 
     /// Whether the identity is denied.
@@ -1302,7 +1364,7 @@ impl GrantTable {
         let mut events = Vec::new();
         let mut keep: BTreeSet<IdentityPublicKey> = BTreeSet::new();
         let mut pending: BTreeMap<IdentityPublicKey, PendingAccount> = BTreeMap::new();
-        let mut blocked: BTreeMap<IdentityPublicKey, PendingAccount> = BTreeMap::new();
+        let mut blocked = BTreeMap::new();
         let mut computers: BTreeMap<IdentityPublicKey, PendingAccount> = BTreeMap::new();
         // Must-fail control (tests only): a list past its time still lets
         // new devices in.
@@ -1359,16 +1421,14 @@ impl GrantTable {
                     let since = self
                         .account_blocked
                         .get(&s.identity)
-                        .filter(|b| b.endpoint == s.endpoint)
-                        .map_or(now, |b| b.since);
-                    blocked.insert(
-                        s.identity,
-                        PendingAccount {
-                            since,
-                            asked_at: since,
-                            ..listed.clone()
-                        },
-                    );
+                        .filter(|(b, _)| b.endpoint == s.endpoint)
+                        .map_or(now, |(b, _)| b.since);
+                    let listed = PendingAccount {
+                        since,
+                        asked_at: since,
+                        ..listed.clone()
+                    };
+                    blocked.insert(s.identity, (listed, auto.then_some(me.endpoint)));
                     continue;
                 }
                 let source = GrantSource::Account {
@@ -1399,11 +1459,7 @@ impl GrantTable {
                     .map(|c| c.role.clone())
                     // Keep local edits for this exact binding. An
                     // automatic role never becomes a durable phone choice.
-                    .or_else(|| {
-                        auto.then(|| {
-                            let_in.unwrap_or_else(|| Role::new("work").expect("valid role"))
-                        })
-                    })
+                    .or_else(|| auto.then(|| let_in.unwrap_or_else(automatic_role)))
                     // Must-fail control: grant even when switched off.
                     .or_else(|| {
                         (s.kind == AccountKind::Computer

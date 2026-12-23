@@ -903,9 +903,19 @@ pub enum DialError {
     /// hosted relay too: the computer lists a waiting device there.
     AwaitingApproval,
     /// `not_authorized`: the computer refused this device
-    /// (`NOT_AUTHORIZED`, `GRANT_REVOKED` or `NOT_PAIRED`): blocked there,
-    /// or no longer allowed.
+    /// (`NOT_AUTHORIZED` or `GRANT_REVOKED`): it is not allowed there, or
+    /// the computer has no current list yet. Dial again later.
     NotAuthorized,
+    /// `not_paired`: the computer's owner ended its pairing with this device
+    /// (`NOT_PAIRED`). Drop the pairing. It is said first, once: the next
+    /// dial gets what the account gives (`awaiting_approval`, say).
+    NotPaired,
+    /// `kept_out`: the computer's owner blocked this device there
+    /// (`KEPT_OUT`). Drop the pairing if there is one, and do not show the
+    /// computer until a dial gets another answer: the account goes on naming
+    /// it. Dial again when the owner asks, or now and then; the two can also
+    /// pair again.
+    KeptOut,
     /// `signed_out`: the computer is not signed in to the account any more
     /// (`SIGNED_OUT`). The list says so too once the servers heard it.
     SignedOut,
@@ -923,7 +933,7 @@ pub enum DialError {
     /// (`UNREACHABLE`, or `REFUSED` for this caller). By design the relay
     /// does not say why, so each of these comes back as this one word: the
     /// computer is offline (not connected to its relay), this device is
-    /// not listed there (blocked, removed, or no longer on the account),
+    /// not listed there (blocked, and told so before; removed, or no longer on the account),
     /// the computer's relay lease is not funded, or its relay is over its
     /// caller cap.
     RelayRefused,
@@ -958,6 +968,8 @@ impl DialError {
         match self {
             Self::AwaitingApproval => "awaiting_approval",
             Self::NotAuthorized => "not_authorized",
+            Self::NotPaired => "not_paired",
+            Self::KeptOut => "kept_out",
             Self::SignedOut => "signed_out",
             Self::Cancelled => "cancelled",
             Self::RouteNotAllowed => "route_not_allowed",
@@ -980,9 +992,9 @@ impl DialError {
         match e {
             NetError::Closed(CloseReason::Peer(code)) => match code {
                 ErrorCode::AwaitingApproval => Self::AwaitingApproval,
-                ErrorCode::NotAuthorized | ErrorCode::GrantRevoked | ErrorCode::NotPaired => {
-                    Self::NotAuthorized
-                }
+                ErrorCode::NotAuthorized | ErrorCode::GrantRevoked => Self::NotAuthorized,
+                ErrorCode::NotPaired => Self::NotPaired,
+                ErrorCode::KeptOut => Self::KeptOut,
                 ErrorCode::SignedOut => Self::SignedOut,
                 ErrorCode::Cancelled => Self::Cancelled,
                 ErrorCode::RouteNotAllowed => Self::RouteNotAllowed,
@@ -1023,6 +1035,8 @@ impl DialError {
             self,
             Self::AwaitingApproval
                 | Self::NotAuthorized
+                | Self::NotPaired
+                | Self::KeptOut
                 | Self::SignedOut
                 | Self::Cancelled
                 | Self::Refused(_)
@@ -1340,7 +1354,8 @@ mod tests {
             (peer(ErrorCode::AwaitingApproval), "awaiting_approval"),
             (peer(ErrorCode::NotAuthorized), "not_authorized"),
             (peer(ErrorCode::GrantRevoked), "not_authorized"),
-            (peer(ErrorCode::NotPaired), "not_authorized"),
+            (peer(ErrorCode::NotPaired), "not_paired"),
+            (peer(ErrorCode::KeptOut), "kept_out"),
             (peer(ErrorCode::SignedOut), "signed_out"),
             (peer(ErrorCode::Cancelled), "cancelled"),
             (peer(ErrorCode::RouteNotAllowed), "route_not_allowed"),

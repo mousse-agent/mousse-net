@@ -76,7 +76,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, MutexGuard};
 
-use mousse_net_core::grants::{Grant, GrantId, Role};
+use mousse_net_core::grants::{Grant, GrantId, GrantSource, Role};
 use mousse_net_core::pairing::{Arrival, InvitationId, InvitationKind, PairingCode, Ticket};
 use mousse_net_core::route_select::WaySet;
 use mousse_net_core::ErrorCode;
@@ -194,6 +194,12 @@ fn request_id(req: &ApprovalRequest) -> String {
     format!("{}-{}", req.conn.0, hex(&req.joiner.fingerprint()))
 }
 
+/// Whether the device keeps this computer out: then what only the Mousse ID
+/// links is no device here, in `peers.list` and in `grants.list`.
+fn keeps_out(shared: &Shared, pin: &mousse_net_core::identity::IdentityPublicKey) -> bool {
+    shared.record(pin).is_some_and(|r| r.keeps_out())
+}
+
 fn grant_json(shared: &Shared, g: &Grant) -> Value {
     let mut row = json!({
         "relay": super::relay::grant_status(shared, g.id.0),
@@ -201,8 +207,8 @@ fn grant_json(shared: &Shared, g: &Grant) -> Value {
         // `account`: a device on this computer's Plus account
         // (docs/account-trust-design.md §8.2); `local`: a pairing.
         "source": match g.source {
-            mousse_net_core::grants::GrantSource::Local => "local",
-            mousse_net_core::grants::GrantSource::Account { .. } => "account",
+            GrantSource::Local => "local",
+            GrantSource::Account { .. } => "account",
         },
         "identity": hex(g.identity.as_bytes()),
         "name": g.name,
@@ -315,6 +321,7 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
                 .host
                 .grants()
                 .iter()
+                .filter(|g| g.source == GrantSource::Local || !keeps_out(shared, &g.identity))
                 .map(|g| grant_json(shared, g))
                 .collect();
             json!({"re": id, "grants": grants})
