@@ -1232,6 +1232,7 @@ struct OverSsh {
     /// The binding of the route, as `peer.add` takes it.
     ssh: Value,
     tag: String,
+    b_tag: String,
     fx: Fx,
 }
 
@@ -1239,19 +1240,47 @@ struct OverSsh {
 /// enough for the connection window of a host.
 const TELL_SOON: [(&str, &str); 2] = [("END_RETRY_FIRST_MS", "2000"), ("END_RETRY_MAX_MS", "2000")];
 
+/// How the two were paired, and what the app says when it adds the host over
+/// SSH.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Added {
+    /// Over SSH alone, both sides given the receipt of the add.
+    WithReceipt,
+    /// Only the host was given it.
+    HostHasReceipt,
+    /// By an invitation first, and then over SSH as [`Added::WithReceipt`].
+    AfterCode,
+    /// The same as [`Added::HostHasReceipt`].
+    AfterCodeHostHasReceipt,
+}
+
+/// The receipt of the SSH add number `n`.
+fn receipt(n: u8) -> String {
+    format!("{n:02x}").repeat(16)
+}
+
 impl OverSsh {
     fn new(tag: &str) -> Self {
+        Self::added(tag, Added::WithReceipt)
+    }
+
+    fn added(tag: &str, how: Added) -> Self {
         let fx = Fx::new(tag);
         let r = fx.remote("b", RemoteOpts::default());
         let way = Forward::to(r.port());
         fx.hosts(&[("box", way.port)]);
         let a_tag = format!("{tag}a");
         let (a_end, mut a) = fx.caller(&a_tag, &TELL_SOON);
-        let (b_end, mut b, _) = host_for(&mut a, &format!("{tag}b"));
+        let (b_end, b, _) = host_for(&mut a, &format!("{tag}b"));
         r.publish(&[(SEL, &b_end.dir, true)]);
         let route = resolve(&mut a, "box");
         pin(&mut a, &route);
-        forget_and_let_in(&mut a, &mut b);
+        if matches!(how, Added::WithReceipt | Added::HostHasReceipt) {
+            a.call("peer.forget", json!({"identity": b.identity}));
+            b.event("peer.ended", |m| m["identity"] == a.identity.as_str());
+        } else {
+            set_ways(&mut a, &b.identity.clone(), &["ssh"]);
+        }
         let ssh = json!({"route_id": route, "selector": SEL, "shell": "sh"});
         let mut over = Self {
             a,
@@ -1263,15 +1292,28 @@ impl OverSsh {
             route,
             ssh,
             tag: a_tag,
+            b_tag: format!("{tag}b"),
             fx,
         };
+        let both = matches!(how, Added::WithReceipt | Added::AfterCode);
+        over.let_in(1);
         let identity = over.b.identity.clone();
-        over.add(&identity);
+        over.add(&identity, both.then_some(1));
         over
     }
 
-    fn add(&mut self, identity: &str) {
-        let add = json!({"identity": identity, "name": "hostB", "ssh": self.ssh});
+    /// The first step of the app's SSH add number `n`: the host lets A in.
+    fn let_in(&mut self, n: u8) {
+        let grant = json!({"identity": self.a.identity, "name": "caller", "receipt": receipt(n)});
+        self.b.call("grant.add", grant);
+    }
+
+    /// The second step: A adds the host.
+    fn add(&mut self, identity: &str, n: Option<u8>) {
+        let mut add = json!({"identity": identity, "name": "hostB", "ssh": self.ssh});
+        if let Some(n) = n {
+            add["receipt"] = json!(receipt(n));
+        }
         self.a.call("peer.add", add);
         until("A is connected", || {
             peer_of(&mut self.a, identity)["dial_state"]["state"] == "connected"
@@ -1304,6 +1346,12 @@ impl OverSsh {
         self.a.kill();
         self.a = self.fx.again(&self.a_end, &self.tag, &TELL_SOON);
         self.a.hello();
+    }
+
+    fn restart_b(&mut self) {
+        self.b.kill();
+        self.b = self.b_end.app(&self.b_tag, &[]);
+        self.b.hello();
     }
 
     /// `b` dropped this caller, which has nothing left to tell.
@@ -1369,6 +1417,91 @@ fn a_removal_is_told_over_ssh_and_then_the_route_is_gone() {
     }
 }
 
+/// A device added over SSH as the app does it hears that it was removed,
+/// whatever the two know the pairing by, also when both started again since.
+/// `restarted`: so they did.
+fn hears_of_the_end(how: Added, restarted: bool) {
+    let tag = format!("named{}{}", how as u8, u8::from(restarted));
+    let mut over = OverSsh::added(&tag, how);
+    let identity = over.b.identity.clone();
+    if restarted {
+        over.restart_b();
+        over.restart_a();
+        until("A is connected", || {
+            peer_of(&mut over.a, &identity)["dial_state"]["state"] == "connected"
+        });
+    }
+    assert_eq!(over.unpair(&identity)["unpaired"], true);
+    over.told();
+    let log = over.b_end.log();
+    let said = log.matches("ended its pairing with this computer").count();
+    let before = usize::from(matches!(how, Added::WithReceipt | Added::HostHasReceipt));
+    assert_eq!(said, before + 1, "{log}");
+    over.restart_b();
+    let b = &mut over.b;
+    assert_eq!(b.call("grants.list", json!({}))["grants"], json!([]));
+    assert_eq!(b.call("peers.list", json!({}))["peers"], json!([]));
+}
+
+/// Control `nameless-end-ignored`.
+#[test]
+fn an_end_over_ssh_is_heard() {
+    for restarted in [false, true] {
+        hears_of_the_end(Added::WithReceipt, restarted);
+        hears_of_the_end(Added::HostHasReceipt, restarted);
+    }
+}
+
+#[test]
+fn an_end_over_ssh_is_heard_by_a_device_paired_by_code_before() {
+    for restarted in [false, true] {
+        hears_of_the_end(Added::AfterCode, restarted);
+        hears_of_the_end(Added::AfterCodeHostHasReceipt, restarted);
+    }
+}
+
+/// A device is removed while it is out of reach and added over SSH again at
+/// once. This computer says the old end while the host has let it in already
+/// and the add is not done here: the host has it say that later, and the new
+/// pairing stays on both sides, also after both start again.
+#[test]
+fn a_device_added_over_ssh_again_at_once_stays() {
+    let mut over = OverSsh::new("sshagain");
+    let (a_id, identity) = (over.a.identity.clone(), over.b.identity.clone());
+    over.cut();
+    assert_eq!(over.unpair(&identity)["unpaired"], true);
+    over.let_in(2);
+    let ins = |b: &App| b.events("conn.up").len();
+    let before = ins(&over.b);
+    over.mend();
+    // Its connection window starts anew.
+    over.restart_a();
+    // Said, and put off. Control `end-beats-add-under-way`.
+    until("A calls to say it", || ins(&over.b) > before);
+    std::thread::sleep(Duration::from_millis(500));
+    let stays = |over: &mut OverSsh| {
+        let row = peer_of(&mut over.b, &a_id);
+        assert!(row["grant"].is_u64(), "{row}: {}", over.b.err());
+    };
+    let ended = over.b.events("peer.ended").len();
+    stays(&mut over);
+    over.add(&identity, Some(2));
+    std::thread::sleep(Duration::from_millis(2500));
+    stays(&mut over);
+    assert_eq!(over.b.events("peer.ended").len(), ended);
+    over.restart_b();
+    over.restart_a();
+    until("A is connected", || {
+        peer_of(&mut over.a, &identity)["dial_state"]["state"] == "connected"
+    });
+    stays(&mut over);
+    let list = over.a.call("peers.list", json!({}));
+    assert_eq!(list["ended"], json!([]), "{list}");
+    // And its end is heard like any other.
+    over.unpair(&identity);
+    over.told();
+}
+
 /// Two devices with one SSH route: removing one tells it over the route and
 /// leaves the route to the other; with the last one it goes.
 #[test]
@@ -1382,7 +1515,7 @@ fn a_route_two_devices_share_goes_with_the_last() {
     let caller = json!({"identity": over.a.identity, "name": "caller"});
     c.call("grant.add", caller);
     over.r.publish(&[(SEL, &c_end.dir, true)]);
-    over.add(&second);
+    over.add(&second, None);
     over.r.publish(&[(SEL, &over.b_end.dir, true)]);
     over.restart_a();
     until("A is connected", || {

@@ -76,9 +76,13 @@ change.
 
 What crosses the wire names the pairing in a way both sides know: by the
 invitations the two paired with. The record keeps the last eight in
-`pairings`, also after the pairing ended. A pairing over SSH has none, so for
-that one only the time counts: it is the pairing there was when the connection
-came up.
+`pairings`, also after the pairing ended. A pairing over SSH has the `receipt`
+the app gives both sides, in `grant.add` on one and `peer.add` on the other. An
+app that adds over SSH to a pairing that stands makes no new one: its receipt
+is said along with the names (`receipts`), and no side looks for it, because
+the other one may not have it. A word that names nothing says nothing of which
+pairing it is: then only the time counts, and it is the pairing there was when
+the connection came up.
 
 - **What is kept.** The record is a tombstone with `ended`: when, the name,
   and the routes and grant that telling the device takes. It is not listed
@@ -101,6 +105,18 @@ came up.
   came up or the call began, and no later one. It also lists the invitations
   of the pairings that ended. A device whose newest one is not among them
   paired again since: it keeps the pairing, and answers that it knows.
+- **Added again meanwhile.** An app adds over SSH in two steps, and the second
+  computer lets the first in (`grant.add`) before that one has it back
+  (`peer.add`). If the first ended the pairing and could not say so yet, that
+  word would end the new one. So a word that does not name the new receipt is
+  put off (`RESET INTERNAL_ERROR`, it is said again later) until the device
+  uses a connection for anything else, or for two minutes.
+- **Both ended it.** An end that meets an end settles both, whatever else
+  links the two: the one that calls is refused with `NOT_PAIRED`, so both know,
+  and nothing is told again. A call that is cut off with `GRANT_REVOKED`
+  before the answer is made once more at once. If the device is still to hear that it was taken off the Mousse ID,
+  the pairing counts as told (`pairing_told`) and the rest waits for the
+  device or the servers.
 - **Let in again.** A grant counts from the moment it is made, not from its
   first stream or from when the record follows it. From then on nothing old is
   said to the device, whether or not it was told before, and `ended` goes
@@ -113,22 +129,27 @@ came up.
   needs it: the device was told, was refused as not paired, or paired again.
 - **What a device is told when it calls.** Only one whose pairing ended
   here hears `NOT_PAIRED`, or `SIGNED_OUT` when the Mousse ID linked the two
-  and this computer signed out. A blocked device and one never known here
-  hear `NOT_AUTHORIZED`. A device called back in, or one this computer is
+  and this computer signed out. One never known here hears `NOT_AUTHORIZED`,
+  and so does a blocked one, except while this computer still has the end of
+  its pairing to tell: it may have ended the pairing too, and neither side
+  would ever hear of the other's end. A device called back in, or one this
+  computer is
   pairing with at the moment, hears neither. The record keeps this in
   `pairing_over` and `account_over`, two flags next to its floors, for as
   long as the record is there; a new pairing clears them.
 - **One direction off is not an end.** While either side still pairs the
   two, the refusal is `NOT_AUTHORIZED` and both keep the other half.
 - A device refused with `NOT_PAIRED` is taken as told of the end that the
-  refusal was about, and of no later one. The tombstone keeps
-  `ended` for a day more, for a device that stopped before it wrote that
-  down.
+  refusal was about, and of no later one. It is not called any more. The
+  tombstone keeps `ended` for a day, for a device that stopped before it
+  wrote that down and calls again.
 
 **Nothing old blocks pairing.** A pairing finishes a removal that stopped
 part way, calls off the telling, and replaces what is left of the last one.
 An invitation the owner makes after a block pairs the device and lifts the
-block; one made before it does not. What an app adds to pair back
+block; one made before it does not. The same holds on the device that joins:
+a join its owner starts after blocking the host lifts that block. What an app
+adds to pair back
 (`peer.add` without `ssh`) is part of the pairing it answers: arriving after
 the block, it is refused as `blocked`. While this computer pairs with a
 device nothing else of it calls the device: a dial under way ends, and the
@@ -264,7 +285,7 @@ Unknown fields are `bad_request`. The app-channel protocol is 1.4.
 | Operation | Answer |
 |---|---|
 | `peers.list {}` | `{peers, ended: [{identity, name, at}]}` |
-| `peer.add {identity, name, role?, routes?, offered?, ssh?}` | `{already, ms?}`; `blocked` without `ssh` for a device that is blocked, until the two pair again |
+| `peer.add {identity, name, role?, routes?, offered?, ssh?, receipt?}` | `{already, ms?}`; `receipt` is the one `grant.add` got on the other computer (16 bytes in hex); `blocked` without `ssh` for a device that is blocked, until the two pair again |
 | `peer.route.add {identity, target, op_id, peer_gen, route_gen, allow_offline?}` | `{destination, way, ms, already, peer_gen, route_gen, policy_gen}` |
 | `peer.route.remove {identity, destination}` | `{removed}` |
 | `peer.route.use_offered {identity, destination}` | as `peer.route.add` |
@@ -347,7 +368,13 @@ its own profile and sockets, restart both part way and read what both list.
 | `dials-over-pairing` | A call to the device takes the place of the pairing under way. |
 | `end-closes-pairing` | A device that hears of the end while the two pair again closes the new pairing with the old one. |
 | `removed-not-kept` | Nothing is kept to say that a pairing ended, so a removed device only hears that it may not come in. |
-| `blocked-reads-removed` | A blocked device is told that it was removed. |
+| `blocked-reads-removed` | A device that is only blocked is told that it was removed. |
+| `crossed-ends-wait` | A blocked device whose pairing ended hears only that it may not come in, so two ends that cross are never settled. |
+| `cut-off-end-not-asked` | A call that the other side's own removal cut off waits for the next try. |
+| `half-told-waits` | A device that was refused as not paired, and that the servers took off the Mousse ID, is still to be told (check `account.ended`). |
+| `receipt-counts-as-pairing` | The receipt of an add to a standing pairing names a new pairing, so the end of it is not heard. |
+| `nameless-end-ignored` | A word that names no pairing reads as one about an older pairing. |
+| `end-beats-add-under-way` | A word about the last pairing ends the one being added over SSH at that moment. |
 | `unknown-reads-removed` | A device never known here is told that it was removed. |
 | `removed-reads-signed-out` | On a computer with no Mousse ID, a removal reads as a sign-out. |
 | `removed-despite-grant` | A device is told that it was removed while it has a grant the records do not name yet. |

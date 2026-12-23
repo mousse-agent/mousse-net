@@ -380,11 +380,22 @@ impl ConnectionGate {
 
     /// What a peer whose link with this device ended is told if it is
     /// refused (`NOT_PAIRED` or `SIGNED_OUT`); `None` leaves
-    /// `NOT_AUTHORIZED`, which a peer refused at the door, a denied one,
-    /// always hears. Call it when the connection registers and right before
-    /// [`ConnectionGate::check`] or [`ConnectionGate::on_timeout`].
+    /// `NOT_AUTHORIZED`. Call it when the connection registers and right
+    /// before [`ConnectionGate::check`] or [`ConnectionGate::on_timeout`].
     pub fn set_unlinked(&mut self, code: Option<ErrorCode>) {
         self.unlinked = code;
+    }
+
+    /// With no invitation open, a peer whose link with this device ended has
+    /// no proof to bring: it is refused with `code` when the connection
+    /// registers, also when it was refused at the door (a denied one).
+    pub fn refuse_unlinked(&mut self, code: ErrorCode) {
+        if matches!(
+            self.state,
+            GateState::AwaitingJoinProof { .. } | GateState::Closed(ErrorCode::NotAuthorized)
+        ) {
+            self.state = GateState::Closed(code);
+        }
     }
 
     /// For a connection that opened as an account phone waiting for Allow

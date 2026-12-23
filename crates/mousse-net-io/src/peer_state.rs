@@ -62,6 +62,9 @@ pub const MAX_FOUND_ROUTES: usize = 4;
 /// How many of the invitations it paired with a record remembers.
 pub const PAIRINGS_KEPT: usize = 8;
 
+/// How many receipts of adds to a standing pairing it remembers.
+const RECEIPTS_KEPT: usize = 2;
+
 /// Who introduced a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -326,6 +329,10 @@ pub struct EndedLink {
     /// When it first called and was refused as not paired any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told_at: Option<u64>,
+    /// The device knows that the pairing ended, and is still to be told of
+    /// `membership`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pairing_told: bool,
     /// The device was taken off this computer's account too: the membership
     /// that ended (its endpoint id, hex). What is said names it, so a device
     /// that is on the account anew goes by its new one. Without `can_dial`
@@ -385,9 +392,14 @@ pub struct PeerStateRecord {
     pub pairing_number: Option<u64>,
     /// The invitations (hex) the two paired with, in either direction, the
     /// newest last: names of a pairing that both sides know. Stays with the
-    /// floors, at most [`PAIRINGS_KEPT`]. A pairing over SSH has none.
+    /// floors, at most [`PAIRINGS_KEPT`]. A pairing over SSH has the receipt
+    /// the app gave both sides.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairings: Vec<String>,
+    /// The receipts of adds to the pairing while it stood
+    /// ([`PeerStateRecord::note_receipt`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<String>,
     /// The device's one list of allowed ways, for both directions: every
     /// way, except those the owner turned off. Empty: every way is off, and
     /// the pairing stays.
@@ -449,6 +461,7 @@ impl PeerStateRecord {
             paired_at: None,
             pairing_number: None,
             pairings: Vec::new(),
+            receipts: Vec::new(),
             ways: WaySet::ALL,
             blocked: false,
             refused: None,
@@ -470,22 +483,65 @@ impl PeerStateRecord {
         self.paired || self.grant.is_some()
     }
 
-    /// The two paired with the invitation `name`.
+    /// The two paired with the invitation `name`. `None`: made without one,
+    /// so what is said of its end names nothing, and is about the pairing
+    /// there was when the connection came up. Call before the record says
+    /// that they are paired.
     fn note_pairing(&mut self, name: Option<&String>) {
-        // One known already: the other direction of the same pairing.
-        let Some(name) = name.filter(|n| !self.pairings.contains(n)) else {
+        let Some(name) = name else {
+            // The other direction of a pairing that stands keeps its name.
+            if !self.is_paired() {
+                self.nameless();
+            }
             return;
         };
+        // One known already: the other direction of the same pairing.
+        if self.pairings.contains(name) || self.receipts.contains(name) {
+            return;
+        }
+        self.receipts.clear();
         self.pairings.push(name.clone());
         let over = self.pairings.len().saturating_sub(PAIRINGS_KEPT);
         self.pairings.drain(..over);
     }
 
+    fn nameless(&mut self) {
+        self.pairings.clear();
+        self.receipts.clear();
+    }
+
+    /// An app adds the device, or lets it in, with `receipt`. While a pairing
+    /// stands that is said of its end as well, and not looked for in what the
+    /// other side says: that one may not have got as far.
+    pub fn note_receipt(&mut self, receipt: &String) {
+        // Must-fail control (tests only): it counts like an invitation.
+        if !self.is_paired() || cfg!(mousse_control = "receipt-counts-as-pairing") {
+            return self.note_pairing(Some(receipt));
+        }
+        if self.pairings.contains(receipt) || self.receipts.contains(receipt) {
+            return;
+        }
+        self.receipts.push(receipt.clone());
+        let over = self.receipts.len().saturating_sub(RECEIPTS_KEPT);
+        self.receipts.drain(..over);
+    }
+
+    /// What names the pairing when its end is said, at most
+    /// [`PAIRINGS_KEPT`].
+    pub fn names(&self) -> Vec<String> {
+        let room = PAIRINGS_KEPT - self.receipts.len().min(PAIRINGS_KEPT);
+        let old = self.pairings.len().saturating_sub(room);
+        [&self.receipts[..], &self.pairings[old..]].concat()
+    }
+
     /// Whether the two paired again since the device wrote down an end that
     /// it says is of the pairings `ended`: it does not name the newest one
-    /// here, so it is not about that.
+    /// here, so it is not about that. A word that names none says nothing of
+    /// it either way.
     pub fn paired_since(&self, ended: &[String]) -> bool {
         self.is_paired()
+            // Must-fail control (tests only): no name reads as an older one.
+            && (!ended.is_empty() || cfg!(mousse_control = "nameless-end-ignored"))
             && self.pairings.last().is_some_and(|n| !ended.contains(n))
             // Must-fail control (tests only): the word ends whatever is there.
             && !cfg!(mousse_control = "end-names-no-pairing")
@@ -494,26 +550,20 @@ impl PeerStateRecord {
     /// The record to call the device with once more, to tell it that the
     /// pairing ended. `None` while something links it (an account's
     /// connection carries the message), while its removal is still under
-    /// way, or when this computer could never call it.
+    /// way, or when this computer could never call it. And once it was told
+    /// by a refusal: it had called, so it calls again if it did not write
+    /// that down.
     pub fn to_tell(&self) -> Option<Self> {
-        let calls = |e: &&EndedLink| e.can_dial || e.membership.is_some();
+        let calls = |e: &&EndedLink| (e.can_dial || e.membership.is_some()) && e.told_at.is_none();
         let ended = self.ended.as_ref().filter(calls)?;
         if self.is_linked() || self.unpair_intent.is_some() {
             return None;
-        }
-        let mut routes = ended.routes.clone();
-        if ended.told_at.is_some() {
-            // Told once: the setup of an `ssh` route is gone.
-            routes.retain(|_, r| r.ssh.is_none());
-            if routes.is_empty() && ended.membership.is_none() {
-                return None;
-            }
         }
         Some(Self {
             paired: true,
             blocked: false,
             name: ended.name.clone(),
-            routes,
+            routes: ended.routes.clone(),
             last_route: ended.last_route.clone(),
             ways: ended.ways,
             ended: None,
@@ -553,6 +603,7 @@ impl PeerStateRecord {
             last_route: self.last_route.clone(),
             ways: self.ways,
             told_at: None,
+            pairing_told: false,
             membership: None,
         }
     }
@@ -699,14 +750,14 @@ impl PeerStateRecord {
 
     /// Whether the device is told, when it calls and nothing links the two,
     /// that its pairing with this computer ended. Also while the removal is
-    /// being finished; not for a removal that blocks it.
+    /// being finished.
     pub fn is_pairing_over(&self) -> bool {
         // Must-fail control (tests only): nothing is kept to say so.
         if cfg!(mousse_control = "removed-not-kept") {
             return false;
         }
         match &self.unpair_intent {
-            Some(intent) => !intent.block && (self.is_paired() || self.pairing_over),
+            Some(_) => self.is_paired() || self.pairing_over,
             None => !self.is_linked() && self.pairing_over,
         }
     }
@@ -909,7 +960,8 @@ pub struct PairedPeer {
     /// Its number, above every earlier pairing with the device
     /// ([`PeerStateLock::next_pairing_number`]).
     pub number: u64,
-    /// The invitation (hex) it was made with, if any.
+    /// The invitation (hex) it was made with, or the receipt the app gave
+    /// both sides, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invitation: Option<String>,
     pub at: u64,
@@ -1987,7 +2039,14 @@ impl PeerStateLock<'_> {
         }
         record.peer_gen = record.peer_gen.saturating_add(1);
         record.pairing_number = Some(pairing.number);
-        record.note_pairing(pairing.invitation.as_ref());
+        let over_ssh = pairing.reached.as_ref().is_some_and(|r| r.ssh.is_some());
+        let added = over_ssh || pairing.source == RouteSource::PairbackOffered;
+        match &pairing.invitation {
+            Some(name) if added => record.note_receipt(name),
+            // The other side may know it by a name that is not known here.
+            None if over_ssh => record.nameless(),
+            name => record.note_pairing(name.as_ref()),
+        }
         record.paired = true;
         record.nothing_over();
         record.name = Some(pairing.name.clone());
@@ -2453,6 +2512,18 @@ impl PeerStateLock<'_> {
         self.edit(identity, |record| {
             if let Some(ended) = record.ended.as_mut().filter(|e| e.end() == *end) {
                 ended.told_at.get_or_insert(now);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The device knows that the pairing of the end `end` is over, and not
+    /// yet that it was taken off the account too.
+    pub fn pairing_end_told(&self, identity: &str, end: &EndName) -> Result<(), PeerStateError> {
+        self.edit(identity, |record| {
+            if let Some(ended) = record.ended.as_mut().filter(|e| e.end() == *end) {
+                ended.pairing_told = true;
             }
             Ok(())
         })?;
@@ -4470,7 +4541,7 @@ mod tests {
             assert!(!get().paired_since(&ended));
         }
         assert!(get().paired_since(&[name(1)]));
-        assert!(get().paired_since(&[]));
+        assert!(!get().paired_since(&[]), "no name says nothing of it");
         assert!(dials(3));
         assert!(get().paired_since(&[name(1), name(2)]));
         // Paired back with the same invitation: the same pairing.
@@ -4495,6 +4566,36 @@ mod tests {
         }
         let kept = held.get(&id).unwrap().unwrap().pairings;
         assert_eq!((kept.len(), kept.last()), (PAIRINGS_KEPT, Some(&name(20))));
+
+        // Added over SSH while it stands: both sides may say the receipt,
+        // and this one does not look for it. Control
+        // `receipt-counts-as-pairing`.
+        let get = || held.get(&id).unwrap().unwrap();
+        let note = |n: Option<u8>| {
+            held.edit(&id, |record| {
+                match n {
+                    Some(n) => record.note_receipt(&name(n)),
+                    None => record.nameless(),
+                }
+                Ok(())
+            })
+            .unwrap();
+        };
+        for n in [30, 31, 31, 32] {
+            note(Some(n));
+        }
+        assert_eq!(get().names().len(), PAIRINGS_KEPT);
+        assert_eq!(get().names()[..2], [name(31), name(32)]);
+        assert_eq!(get().names().last(), Some(&name(20)));
+        assert!(!get().paired_since(&[name(20)]));
+        assert!(get().paired_since(&[name(19)]));
+        // An app that names none: whatever the device says is about it.
+        note(None);
+        assert_eq!(get().names(), Vec::<String>::new());
+        assert!(!get().paired_since(&[name(1)]));
+        note(Some(33));
+        assert_eq!(get().names(), [name(33)]);
+        assert!(!get().paired_since(&[name(1)]));
         drop(held);
         let _ = fs::remove_dir_all(&dir);
     }

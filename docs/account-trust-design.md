@@ -519,7 +519,8 @@ start".
   names that membership on `mousse-ended`; a removed computer that calls is
   called back. It drops the one that says so at once, without waiting for
   Plus, unless it is a member under another id by now. Nothing is said any
-  more once Plus confirmed the removal: then Plus tells it. A phone hears
+  more once Plus confirmed the removal: then Plus tells it. Where a pairing
+  ended too, the computer also has to have heard that. A phone hears
   it from Plus only.
 - **Accepted:** a device removed on the website can still reach a computer
   directly until that computer hears of it. What Mousse's servers carry (the
@@ -940,6 +941,7 @@ control build fails its tests.
 | `removal-any-account` | `account.ended` | a removal is put to another Mousse ID, which knows no such device |
 | `any-removal-waits` | `account.ended` | a removal that waits for one Mousse ID makes a confirmed one on another say that it waits |
 | `stale-refusal-counts` | `account.ended` | a refusal from before a removal counts as word of it |
+| `half-told-waits` | `account.ended` | a computer that heard that its pairing ended, and that Plus took off the Mousse ID, is still to be told |
 | `account-client-outage-cuts-off` | `account.client` | the phone drops a computer once its list's time is over |
 | `account-replaces-paired` | `account.grants` | the account replaces a pairing |
 | `stream-outlives-grant` | `account.provision` | a stream let in under the account grant goes on under the pairing's once the account ends |

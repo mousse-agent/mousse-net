@@ -230,7 +230,7 @@ id = "account.ended"
 title = "Two and three real computers on one Mousse ID, restarted part way: a computer that signs out is gone from the others at once, also without Mousse's servers and when they were off, and the servers hear of it later; a device taken off the Mousse ID is gone from every computer, its pairing by hand too, and the answer says what still has to hear, waits over a sign-out, and is said of that membership only"
 plan = "docs/account-trust-design.md §5.3"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
-min_tests = 15
+min_tests = 17
 local = [
   { target = "windows-x64", host = "windows-x86_64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--bin", "mousse-helper", "--test", "account_ended", "--no-fail-fast"] },
   { target = "macos-arm64", host = "macos-aarch64", command = ["cargo", "test", "-p", "mousse-helper", "--all-features", "--bin", "mousse-helper", "--test", "account_ended", "--no-fail-fast"] },
@@ -244,6 +244,7 @@ control = [
   { name = "old-removal-ends-new-link", breaks = "word of a removal from before ends the link of a computer that signed in again since", env = { RUSTFLAGS = '--cfg mousse_control="old-removal-ends-new-link"' } },
   { name = "old-sign-out-ends-new-link", breaks = "word of a sign-out from before ends the link of a computer that signed in again since", env = { RUSTFLAGS = '--cfg mousse_control="old-sign-out-ends-new-link"' } },
   { name = "sign-out-drops-removals", breaks = "a device taken off while the servers were away is back on the other computers once this one signs out", env = { RUSTFLAGS = '--cfg mousse_control="sign-out-drops-removals"' } },
+  { name = "half-told-waits", breaks = "a device that was refused as not paired, and that the servers took off the Mousse ID, is still to be told", env = { RUSTFLAGS = '--cfg mousse_control="half-told-waits"' } },
   { name = "removal-any-account", breaks = "a removal kept over a sign-out is put to another Mousse ID, which knows no such device, and is dropped", env = { RUSTFLAGS = '--cfg mousse_control="removal-any-account"' } },
 ]
 

@@ -49,6 +49,7 @@ use mousse_net_core::pairing::{
     ApprovalEnd, DirectCode, DirectEnd, DirectJoinerState, DirectPaired, DirectRequestId,
     InvitationId, RequestDecision, RequestPresence,
 };
+use mousse_net_core::time::UnixTime;
 use mousse_net_core::ErrorCode;
 use mousse_net_io::pipe::LocalRoute;
 use mousse_net_io::store::{hex, short_id};
@@ -512,7 +513,8 @@ fn start_join(
         }
         st.name.clone()
     };
-    let (setup, fence) = flow_setup(shared);
+    let now = UnixTime(crate::peer::now_secs());
+    let (setup, fence) = flow_setup(shared, now);
     let join = match shared
         .caller
         .join_direct(&setup, &address.to_string(), code, &name)
@@ -576,10 +578,17 @@ impl crate::direct::WriteFence for AppFence {
     }
 }
 
-/// What a flow starting now uses: the records, the denied identities, its
-/// own fence (from now on), and the pause's lock for whether it may
-/// contact a host.
-fn flow_setup(shared: &Arc<Shared>) -> (mousse_net_io::DirectSetup, Arc<crate::direct::FlowFence>) {
+/// What a flow starting now uses: the records, the identities denied since
+/// the owner asked for it (`asked`; the start of time for a recovery, so any
+/// denied one), its own fence (from now on), and the pause's lock for whether
+/// it may contact a host.
+fn flow_setup(
+    shared: &Arc<Shared>,
+    asked: UnixTime,
+) -> (mousse_net_io::DirectSetup, Arc<crate::direct::FlowFence>) {
+    let host = shared.host.clone();
+    let denied: mousse_net_io::tls::DeniedCheck =
+        Arc::new(move |identity| host.is_denied_since(identity, asked));
     let started = super::super::lock(&shared.core).join_seq;
     let fence: Arc<dyn crate::direct::WriteFence> = Arc::new(AppFence {
         shared: Arc::downgrade(shared),
@@ -593,7 +602,7 @@ fn flow_setup(shared: &Arc<Shared>) -> (mousse_net_io::DirectSetup, Arc<crate::d
     crate::direct::setup(
         &shared.info.state_dir,
         shared.caller.addr_policy().clone(),
-        shared.direct_denied.clone(),
+        denied,
         Some(fence),
         Some(may_contact),
     )
@@ -1160,10 +1169,10 @@ fn resume_now(shared: &Arc<Shared>) {
             // Must-fail control (tests only): one fence for every recovery.
             let (setup, fence) = if cfg!(mousse_control = "direct-fence-shared") {
                 shared_fence
-                    .get_or_insert_with(|| flow_setup(shared))
+                    .get_or_insert_with(|| flow_setup(shared, UnixTime(0)))
                     .clone()
             } else {
-                flow_setup(shared)
+                flow_setup(shared, UnixTime(0))
             };
             fences.push(fence);
             Some(setup)

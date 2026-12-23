@@ -665,10 +665,19 @@ fn added_device(
         id,
         op,
         map,
-        &["identity", "name", "role", "routes", "offered", "ssh"],
+        &[
+            "identity", "name", "role", "routes", "offered", "ssh", "receipt",
+        ],
     )?;
     let pin = read_pin(id, op, map)?;
     let name = text_field(id, op, map, "name")?;
+    let receipt = match map.get("receipt") {
+        None | Some(Value::Null) => None,
+        Some(v) => match super::pairing::parse_invitation(v.as_str()) {
+            Some(r) => Some(hex(&r.0)),
+            None => return Err(error(id, "bad_request", "receipt is 16 bytes in hex")),
+        },
+    };
     let policy = shared.caller.addr_policy();
     // The routes a host sends when it pairs back: private ranges only;
     // the others it offered are suggestions, never dialled (§1.3).
@@ -702,7 +711,7 @@ fn added_device(
             .to_owned(),
         // Taken under the lock it is stored under.
         number: 0,
-        invitation: None,
+        invitation: receipt,
         at: crate::peer::now_secs(),
         source: RouteSource::PairbackOffered,
         routes,
@@ -725,6 +734,9 @@ fn store_device(shared: &Shared, mut peer: PairedPeer) -> Result<bool, PeerState
             held.edit(&peer.identity, |record| {
                 record.name = Some(peer.name.clone());
                 record.role = Some(peer.role.clone());
+                if let Some(receipt) = &peer.invitation {
+                    record.note_receipt(receipt);
+                }
                 Ok(())
             })?;
         } else {
