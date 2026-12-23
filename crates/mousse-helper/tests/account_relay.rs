@@ -376,13 +376,26 @@ fn automatic_computer_manual_pairback_survives_sign_out() {
 /// has to reach B all the same.
 #[test]
 fn a_pairing_left_on_one_computer_still_calls_through_the_hosted_relay() {
-    let fleet = Fleet::start(1);
+    half_pairing_calls(Fleet::start(1), "10000");
+}
+
+/// The same with a relay that takes longer to refuse the pairing's key than
+/// the whole dial may last: the account's key still gets its turn, first in
+/// the next dial.
+#[test]
+fn a_slow_refusal_never_keeps_the_accounts_key_from_its_turn() {
+    half_pairing_calls(Fleet::start_refusing(1, 5_000), "1000");
+}
+
+/// `dial_ms`: a relay dial's time; a race of them may last twice that.
+fn half_pairing_calls(fleet: Fleet, dial_ms: &str) {
     let left = Endpoint::init("half-left");
     let right = Endpoint::init("half-right");
     let opts = [
         ("ACCOUNT_COMPUTERS", "1"),
         ("JOIN_PROOF_WAIT_MS", "1000"),
         ("PLUS_SLOT_READ_SECS", "10"),
+        ("VIA_RELAY_DIAL_MS", dial_ms),
     ];
     let mut a = host_with(&fleet, &left, true, false, &opts);
     let mut b = host_with(&fleet, &right, true, false, &opts);

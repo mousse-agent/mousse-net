@@ -71,6 +71,12 @@ pub struct Fleet {
 impl Fleet {
     /// Plus and `n` hosted relays; the fleet Plus lists is the first one.
     pub fn start(n: usize) -> Self {
+        Self::start_refusing(n, RelayLimits::DEFAULT.refuse_ms())
+    }
+
+    /// [`Fleet::start`] with relays that answer a refused call after
+    /// `refuse_ms`.
+    pub fn start_refusing(n: usize, refuse_ms: u64) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -80,7 +86,7 @@ impl Fleet {
         let issuer = Arc::new(rt.block_on(TestIssuerStandIn::start(77)));
         let mut relays = Vec::new();
         for i in 0..n {
-            relays.push(start_relay(&rt, &plus, &issuer, i));
+            relays.push(start_relay(&rt, &plus, &issuer, i, refuse_ms));
         }
         let stop = Arc::new(AtomicBool::new(false));
         let bridge = std::thread::spawn({
@@ -297,6 +303,7 @@ fn start_relay(
     plus: &PlusStandIn,
     issuer: &TestIssuerStandIn,
     i: usize,
+    refuse_ms: u64,
 ) -> HostedRelay {
     let tag = mousse_net_io::rng::random_bytes::<6>();
     let path = std::env::temp_dir().join(format!("mousse-helper-hosted-{i}-{}", hex(&tag)));
@@ -328,7 +335,7 @@ fn start_relay(
             state: dir,
             listen: "127.0.0.1:0".parse().unwrap(),
             limits: RelayLimits::DEFAULT
-                .with_overrides(&[("RELAY_STATE_POLL_MS", 100)])
+                .with_overrides(&[("RELAY_STATE_POLL_MS", 100), ("RELAY_REFUSE_MS", refuse_ms)])
                 .unwrap(),
             udp_port: Some(0),
             hosted: Some(HostedConfig {

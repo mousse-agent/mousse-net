@@ -282,6 +282,9 @@ pub struct State {
     sessions: Mutex<HashMap<String, HashSet<u64>>>,
     /// The hosted relays' registrations (Phase 4).
     hosted: Mutex<hosted::Runtime>,
+    /// The paired computers to call with the account's key first
+    /// ([`caller_keys`]).
+    account_first: Mutex<HashSet<IdentityPublicKey>>,
 }
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -325,6 +328,7 @@ impl State {
             bulk: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             hosted: Mutex::new(hosted::Runtime::default()),
+            account_first: Mutex::new(HashSet::new()),
         }
     }
 
@@ -1810,22 +1814,38 @@ fn caller_key(shared: &Shared, pin: &IdentityPublicKey) -> Result<Arc<RelayClien
     shared.relay.key(CALLER_KEY_INFO, &entry.salt)
 }
 
+/// A key to call a host with, and whether the account gave it to a
+/// computer this device is also paired with.
+type CallKey = (Arc<RelayClientKey>, bool);
+
 /// The caller keys to call `pin` with, in order. The host lists the key of
 /// the grant it holds for this device, and this device cannot see which
 /// that is: the pairing may have ended there alone, and the account lets
 /// this device in instead. So a paired computer of the same account is also
-/// called with the key the account gives.
-fn caller_keys(
-    shared: &Shared,
-    pin: &IdentityPublicKey,
-) -> Result<Vec<Arc<RelayClientKey>>, String> {
-    let mut keys = vec![caller_key(shared, pin)?];
+/// called with the key the account gives. The key that got through last
+/// goes first; after a dial that failed, the other one does, so a relay
+/// that is slow to refuse the first never keeps the second from its turn.
+fn caller_keys(shared: &Shared, pin: &IdentityPublicKey) -> Result<Vec<CallKey>, String> {
+    let mut keys = vec![(caller_key(shared, pin)?, false)];
     if let Some(pair) = other_account_secret(shared, pin) {
-        keys.push(Arc::new(RelayClientKey::new(
-            mousse_net_core::account::caller_key(&pair),
-        )));
+        let key = RelayClientKey::new(mousse_net_core::account::caller_key(&pair));
+        keys.push((Arc::new(key), true));
+        if guard(&shared.relay.account_first).contains(pin) {
+            keys.reverse();
+        }
     }
     Ok(keys)
+}
+
+/// Call `pin` with the account's key first from now on, or with the
+/// pairing's.
+fn call_first(shared: &Shared, pin: &IdentityPublicKey, account: bool) {
+    let mut first = guard(&shared.relay.account_first);
+    if account {
+        first.insert(*pin);
+    } else {
+        first.remove(pin);
+    }
 }
 
 /// The account's pair secret for the computer `pin`, when this device
@@ -2300,14 +2320,15 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
 /// host. `CALL` comes first because the host may list the key before this
 /// device stored the pair secret, and then holds the tag no more. Nothing
 /// is admitted into the host's session here. The host's own refusal ends
-/// the race; a relay that failed cools off in the dialer's pool.
+/// the race; a relay that failed cools off in the dialer's pool. Gives too
+/// whether the account's key got through ([`CallKey`]).
 async fn attempt(
     shared: &Shared,
     pin: &IdentityPublicKey,
-    (keys, join_tag, class): (&[Arc<RelayClientKey>], Option<&[u8; 32]>, Class),
+    (keys, join_tag, class): (&[CallKey], Option<&[u8; 32]>, Class),
     target: &RelayTarget,
     deadline: tokio::time::Instant,
-) -> Result<(Step1<WsPipe>, Option<ObserveToken>), Attempt<NetError>> {
+) -> Result<(Step1<WsPipe>, Option<ObserveToken>, bool), Attempt<NetError>> {
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let route = &target.route;
     // A refusal the relay delays past the dial's time ends in a timeout, so
@@ -2316,7 +2337,9 @@ async fn attempt(
         matches!(called, Err(RelayError::Unreachable | RelayError::Timeout))
     };
     let mut called = Err(RelayError::Unreachable);
-    for key in keys {
+    let mut account = false;
+    for (key, by_account) in keys {
+        account = *by_account;
         called = dial_call(&target.addr, route.relay, route.handle, key, class, left()).await;
         if !not_admitted(&called) {
             break;
@@ -2324,6 +2347,7 @@ async fn attempt(
     }
     let pipe = match (called, join_tag) {
         (called, Some(tag)) if not_admitted(&called) && class == Class::Interactive => {
+            account = false;
             dial_join(&target.addr, route.relay, route.handle, *tag, left()).await
         }
         (called, _) => called,
@@ -2337,7 +2361,7 @@ async fn attempt(
     })?;
     let token = pipe.take_observe_token();
     match tokio::time::timeout(dial_within(), shared.caller.step1(pipe, *pin)).await {
-        Ok(Ok(passed)) => Ok((passed, token)),
+        Ok(Ok(passed)) => Ok((passed, token, account)),
         Ok(Err(e)) => Err(step1_failure(e)),
         Err(_) => Err(Attempt::Answer(NetError::Timeout(
             "peer TLS through the relay",
@@ -2568,9 +2592,18 @@ impl RelayTries {
                 attempt(shared, pin, how, &t, deadline).await
             })
             .await;
+        if let [(_, first), _] = keys[..] {
+            let account = match &raced {
+                Ok(won) => won.conn.2,
+                // The host answered: the key got through.
+                Err(RaceError::Stopped { .. }) => first,
+                Err(_) => !first,
+            };
+            call_first(shared, pin, account);
+        }
         match raced {
             Ok(won) => {
-                let (passed, token) = won.conn;
+                let (passed, token, _) = won.conn;
                 let mut candidate = self
                     .candidates
                     .iter()
