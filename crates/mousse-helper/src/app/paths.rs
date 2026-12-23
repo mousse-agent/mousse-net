@@ -1562,7 +1562,7 @@ fn dial_ended(
         }
         // Must-fail control (tests only): this side keeps its half.
         if !cfg!(mousse_control = "end-not-heard") {
-            ending::heard(shared, pin, (record.peer_gen, record.grant), code);
+            ending::heard(shared, pin, (record.peer_gen, record.grant), None, code);
         }
     }
     let now = match find_peer(shared, pin) {

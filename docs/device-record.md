@@ -74,6 +74,12 @@ ID membership (its endpoint id), or both, and changes nothing once the link
 it names is not the one there is. That is checked under the same lock as the
 change.
 
+What crosses the wire names the pairing in a way both sides know: by the
+invitations the two paired with. The record keeps the last eight in
+`pairings`, also after the pairing ended. A pairing over SSH has none, so for
+that one only the time counts: it is the pairing there was when the connection
+came up.
+
 - **What is kept.** The record is a tombstone with `ended`: when, the name,
   and the routes and grant that telling the device takes. It is not listed
   as a device. `peers.list` names it in `ended` until the device knows.
@@ -92,7 +98,19 @@ change.
   counts as told.
 - **Hearing.** The device drops its own half and says `peer.ended {by:
   "device"}`. The word ends the pairing that was there when the connection
-  came up or the call began, and no later one.
+  came up or the call began, and no later one. It also lists the invitations
+  of the pairings that ended. A device whose newest one is not among them
+  paired again since: it keeps the pairing, and answers that it knows.
+- **Let in again.** A grant counts from the moment it is made, not from its
+  first stream or from when the record follows it. From then on nothing old is
+  said to the device, whether or not it was told before, and `ended` goes
+  once the record has the grant. Removing a device ends a grant that is not
+  committed yet as well.
+- **Over SSH.** The setup of an `ssh` route (its config and pin) stays while
+  an `ended` that is still to be told may take that route, also when the app
+  sent `ssh.forget`, which only takes the route off the devices. Its file says
+  `leaving` meanwhile. It is deleted once no device has the route and no end
+  needs it: the device was told, was refused as not paired, or paired again.
 - **What a device is told when it calls.** Only one whose pairing ended
   here hears `NOT_PAIRED`, or `SIGNED_OUT` when the Mousse ID linked the two
   and this computer signed out. A blocked device and one never known here
@@ -316,6 +334,10 @@ its own profile and sockets, restart both part way and read what both list.
 | `end-not-kept` | What is still to be told is forgotten. |
 | `one-way-off-ends-link` | A direction turned off reads as the end of the pairing. |
 | `late-end-sticks` | A late word about an earlier pairing ends the new one. |
+| `end-names-no-pairing` | A word about an ended pairing ends whatever pairs the two when it is read, a newer pairing too. |
+| `old-end-told-to-new-pairing` | A device that was let in again is told of the end of the pairing before, until the records follow the grant. |
+| `provisional-outlives-removal` | A device removed right after it was let in stays let in. |
+| `ended-ssh-dropped` | The setup of an SSH route goes with the device, before the device could be told over it. |
 | `ended-caller-unlisted` | A removed device away from home never hears of it: the relay no longer lets it through. |
 | `old-block-refuses-pairing` | A block from before the invitation refuses the device it is for. |
 | `old-block-outlives-pairing` | A block from before stays after the device paired again. |

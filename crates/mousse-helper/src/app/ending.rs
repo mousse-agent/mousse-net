@@ -17,6 +17,10 @@
 //! - **Ended there** ([`heard`]). The device said so on a call of its own
 //!   ([`serve`]) or refused one of this computer's. Its record goes, unless
 //!   the two paired again since the word was asked for.
+//! - **Paired again.** What is said of an end names the pairings that ended,
+//!   so it never ends one that the device made since, however late it gets
+//!   there. And nothing old is said to a device that was let in again
+//!   ([`paired_again`]).
 //! - One direction turned off is not an end: the device is refused with
 //!   `NOT_AUTHORIZED`, and both keep the other.
 
@@ -24,11 +28,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mousse_net_core::cbor::{Fields, Value as Cbor};
+use mousse_net_core::cbor::{self, Fields, Value as Cbor};
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::mux::PriorityClass;
 use mousse_net_core::ErrorCode;
-use mousse_net_io::peer_state::{EndName, EndedLink, PeerStateRecord};
+use mousse_net_io::peer_state::{EndName, EndedLink, PeerStateRecord, PAIRINGS_KEPT};
 use mousse_net_io::store::{hex, short_id, unhex};
 use mousse_net_io::{CloseReason, Connection, MuxStream, NetError};
 use serde_json::{json, Value};
@@ -213,6 +217,7 @@ fn note_told(shared: &Shared, identity: &str, end: &EndName) {
     if let Err(e) = done {
         applog::line(format!("keeping that a device was told failed: {e}"));
     }
+    devices::drop_left_ssh(shared);
     shared.ending.through.send_modify(|n| *n += 1);
 }
 
@@ -253,6 +258,9 @@ async fn tell(shared: &Arc<Shared>, pin: &IdentityPublicKey, record: &PeerStateR
     let Some(ended) = &record.ended else {
         return true;
     };
+    if paired_again(shared, pin) {
+        return false;
+    }
     let end = ended.end();
     let old = ended
         .told_at
@@ -275,6 +283,15 @@ async fn tell(shared: &Arc<Shared>, pin: &IdentityPublicKey, record: &PeerStateR
         false
     };
     told && known(shared, pin, &end)
+}
+
+/// Whether `pin` was let in again, also when its grant is not committed yet
+/// or its record does not say so yet: the end that the record still has is of
+/// the pairing before. It goes once the record follows, and is told after all
+/// should the grant lapse.
+fn paired_again(shared: &Shared, pin: &IdentityPublicKey) -> bool {
+    // Must-fail control (tests only): only what the record says counts.
+    shared.host.holds_pairing(pin) && !cfg!(mousse_control = "old-end-told-to-new-pairing")
 }
 
 /// A connection to `pin` that is up and may carry an engine stream.
@@ -332,10 +349,13 @@ async fn say(shared: &Shared, pin: &IdentityPublicKey, end: &EndName, conn: &Con
         return false;
     }
     // Paired again while the call was out: there is nothing to say any more.
-    let Some(ended) = shared
+    let Some(message) = shared
         .record(pin)
-        .and_then(|r| r.ended)
-        .filter(|e| e.end() == *end)
+        .filter(|_| !paired_again(shared, pin))
+        .and_then(|r| {
+            let ended = r.ended.as_ref().filter(|e| e.end() == *end)?;
+            Some(message(ended, &r.pairings))
+        })
     else {
         return false;
     };
@@ -346,7 +366,7 @@ async fn say(shared: &Shared, pin: &IdentityPublicKey, end: &EndName, conn: &Con
         return false;
     };
     let (reader, writer) = stream.split();
-    if stream::write(&writer, &message(&ended)).await.is_err() {
+    if stream::write(&writer, &message).await.is_err() {
         return false;
     }
     writer.finish();
@@ -368,34 +388,64 @@ async fn say(shared: &Shared, pin: &IdentityPublicKey, end: &EndName, conn: &Con
     }
 }
 
-/// The answer, and the message for a pairing that ended: an empty map.
+/// The answer: an empty map.
 fn empty() -> Vec<u8> {
     crate::plus::proto::map(Vec::new())
 }
 
-/// What is said of `ended`: `{1: the membership that ended too}`, or
-/// [`empty`].
-fn message(ended: &EndedLink) -> Vec<u8> {
-    let endpoint = ended.membership.as_ref().and_then(|e| unhex(e).ok());
-    let of = endpoint.map(|e| (1, Cbor::Bytes(e)));
-    crate::plus::proto::map(of.into_iter().collect())
+/// What is said of `ended`: `{1: the membership that ended too, 2: the
+/// invitations of the pairings that ended}`, each only when there is one.
+fn message(ended: &EndedLink, pairings: &[String]) -> Vec<u8> {
+    let bytes = |name: &String| unhex(name).ok().map(Cbor::Bytes);
+    let membership = ended.membership.as_ref().and_then(bytes);
+    let pairings: Vec<Cbor> = pairings.iter().filter_map(bytes).collect();
+    let pairings = (!pairings.is_empty()).then_some(Cbor::Array(pairings));
+    let of = [(1, membership), (2, pairings)];
+    crate::plus::proto::map(
+        of.into_iter()
+            .filter_map(|(key, value)| Some((key, value?)))
+            .collect(),
+    )
 }
 
-/// Read a [`message`]: the membership it names. An error for any other.
-fn read_message(message: &[u8]) -> Result<Option<[u8; 16]>, ()> {
-    if message == empty() {
-        return Ok(None);
-    }
-    let mut f = Fields::decode(message).map_err(|_| ())?;
-    let endpoint = f.bytes(1).map_err(|_| ())?;
+/// What a [`message`] names.
+struct Said {
+    membership: Option<[u8; 16]>,
+    /// The invitations (hex) of the pairings that ended.
+    pairings: Vec<String>,
+}
+
+/// Read a [`message`]. An error for any other.
+fn read_message(message: &[u8]) -> Result<Said, ()> {
+    let id = |value: Cbor| match value {
+        Cbor::Bytes(b) => <[u8; 16]>::try_from(b).map_err(|_| ()),
+        _ => Err(()),
+    };
+    let mut f = Fields::from_value(cbor::decode(message).map_err(|_| ())?).map_err(|_| ())?;
+    let membership = f.optional(1).map(id).transpose()?;
+    let pairings = match f.optional(2) {
+        None => Vec::new(),
+        Some(Cbor::Array(all)) if (1..=PAIRINGS_KEPT).contains(&all.len()) => all
+            .into_iter()
+            .map(|name| id(name).map(|n| hex(&n)))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(()),
+    };
     f.finish().map_err(|_| ())?;
-    endpoint.try_into().map(Some).map_err(|_| ())
+    Ok(Said {
+        membership,
+        pairings,
+    })
 }
 
 /// The device knows of the end `end`: nothing of it is kept here.
 fn known(shared: &Arc<Shared>, pin: &IdentityPublicKey, end: &EndName) -> bool {
     let identity = hex(pin.as_bytes());
     crate::peer::crash_point("end-told");
+    // It knows, and the two are paired by now: no end to report.
+    if paired_again(shared, pin) {
+        return false;
+    }
     let name = shared
         .record(pin)
         .and_then(|r| r.ended)
@@ -406,6 +456,7 @@ fn known(shared: &Arc<Shared>, pin: &IdentityPublicKey, end: &EndName) -> bool {
         Ok(true) => {
             relay::forget_peer(shared, pin, paths::account_link(shared, pin));
             relay::refresh_allow(shared);
+            devices::drop_left_ssh(shared);
             applog::line(format!("{} knows that its pairing ended", short_id(pin)));
             shared.ending.through.send_modify(|n| *n += 1);
             shared.event(json!({
@@ -527,20 +578,30 @@ pub(super) fn over(e: &NetError) -> Option<ErrorCode> {
 pub(super) type Seen = (u64, Option<u64>);
 
 /// The device `pin` ended the pairing `seen`: its record goes here too, and
-/// nobody is told. `true` once it is gone, or was before; `false` when it
-/// could not be written down, or the two paired again since `seen`.
+/// nobody is told. `named`: the pairings (invitations) it says ended, when it
+/// said so in words. `true` once it is gone, or was before, or when the
+/// pairing here is newer than those named; `false` when it could not be
+/// written down, or the two paired again since `seen`.
 pub(super) fn heard(
     shared: &Arc<Shared>,
     pin: &IdentityPublicKey,
     seen: Seen,
+    named: Option<&[String]>,
     code: ErrorCode,
 ) -> bool {
     let identity = hex(pin.as_bytes());
     let before = shared.record(pin);
-    let done = shared
-        .peers()
-        .locked(|held| held.intend_ended_by_peer(&identity, seen, crate::peer::now_secs()));
+    let mut newer = false;
+    let done = shared.peers().locked(|held| {
+        let record = held.get(&identity)?;
+        newer = named.is_some_and(|n| record.is_some_and(|r| r.paired_since(n)));
+        if newer {
+            return Ok(false);
+        }
+        held.intend_ended_by_peer(&identity, seen, crate::peer::now_secs())
+    });
     match done {
+        Ok(false) if newer => return true,
         Ok(true) => {}
         Ok(false) => return !shared.record(pin).is_some_and(|r| r.is_paired()),
         Err(mousse_net_io::peer_state::PeerStateError::NoPeer) => return true,
@@ -583,14 +644,17 @@ pub(super) async fn serve(
         Ok(Some(message)) => read_message(&message),
         _ => Err(()),
     };
-    let Ok(membership) = read else {
+    let Ok(said) = read else {
         return writer.reset(ErrorCode::ProtocolError);
     };
     let _listed = relay::keep_listed(&shared, &pin);
     // Must-fail control (tests only): it is answered, and nothing ends.
     let done = cfg!(mousse_control = "end-not-heard")
-        || seen.is_none_or(|seen| heard(&shared, &pin, seen, ErrorCode::NotPaired));
-    if let (Some(endpoint), Some(account)) = (membership, shared.engine.account()) {
+        || seen.is_none_or(|seen| {
+            let named = Some(&said.pairings[..]);
+            heard(&shared, &pin, seen, named, ErrorCode::NotPaired)
+        });
+    if let (Some(endpoint), Some(account)) = (said.membership, shared.engine.account()) {
         account.taken_off(&shared.engine, &pin, endpoint);
     }
     if !done {
@@ -661,4 +725,44 @@ pub(super) fn refused(
         return;
     }
     shared.keep.kick(paths::Kick::Reset(Some(identity)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(of: Vec<(u64, Cbor)>) -> Vec<u8> {
+        crate::plus::proto::map(of)
+    }
+
+    /// What is said names the membership and the pairings that ended, and is
+    /// read back as said. Anything else is refused.
+    #[test]
+    fn a_word_is_read_as_it_was_said() {
+        let id = |n: u8| Cbor::Bytes(vec![n; 16]);
+        let read = |m: &[u8]| read_message(m).map(|s| (s.membership, s.pairings));
+        let named = |n: u8| hex(&[n; 16]);
+        let none = map(Vec::new());
+        assert_eq!(read(&none), Ok((None, Vec::new())));
+        assert_eq!(read(&map(vec![(1, id(7))])), Ok((Some([7; 16]), vec![])));
+        let both = map(vec![(1, id(7)), (2, Cbor::Array(vec![id(1), id(2)]))]);
+        let names = vec![named(1), named(2)];
+        assert_eq!(read(&both), Ok((Some([7; 16]), names.clone())));
+        let ended: EndedLink = serde_json::from_value(json!({
+            "at": 1, "can_dial": true, "ways": [], "membership": named(7),
+        }))
+        .unwrap();
+        assert_eq!(message(&ended, &names), both);
+        for bad in [
+            map(vec![(1, Cbor::Bytes(vec![7; 15]))]),
+            map(vec![(2, id(1))]),
+            map(vec![(2, Cbor::Array(Vec::new()))]),
+            map(vec![(2, Cbor::Array(vec![id(1); PAIRINGS_KEPT + 1]))]),
+            map(vec![(2, Cbor::Array(vec![Cbor::Bytes(vec![1; 17])]))]),
+            map(vec![(3, id(1))]),
+            b"no map".to_vec(),
+        ] {
+            assert!(read(&bad).is_err(), "{bad:?}");
+        }
+    }
 }

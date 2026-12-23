@@ -59,6 +59,9 @@ pub const MAX_REMOVED_ROUTES: usize = 128;
 /// more takes the place of the one that worked longest ago.
 pub const MAX_FOUND_ROUTES: usize = 4;
 
+/// How many of the invitations it paired with a record remembers.
+pub const PAIRINGS_KEPT: usize = 8;
+
 /// Who introduced a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -380,6 +383,11 @@ pub struct PeerStateRecord {
     /// Latest pairing number accepted for completion replay fencing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_number: Option<u64>,
+    /// The invitations (hex) the two paired with, in either direction, the
+    /// newest last: names of a pairing that both sides know. Stays with the
+    /// floors, at most [`PAIRINGS_KEPT`]. A pairing over SSH has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairings: Vec<String>,
     /// The device's one list of allowed ways, for both directions: every
     /// way, except those the owner turned off. Empty: every way is off, and
     /// the pairing stays.
@@ -440,6 +448,7 @@ impl PeerStateRecord {
             name: None,
             paired_at: None,
             pairing_number: None,
+            pairings: Vec::new(),
             ways: WaySet::ALL,
             blocked: false,
             refused: None,
@@ -461,6 +470,27 @@ impl PeerStateRecord {
         self.paired || self.grant.is_some()
     }
 
+    /// The two paired with the invitation `name`.
+    fn note_pairing(&mut self, name: Option<&String>) {
+        // One known already: the other direction of the same pairing.
+        let Some(name) = name.filter(|n| !self.pairings.contains(n)) else {
+            return;
+        };
+        self.pairings.push(name.clone());
+        let over = self.pairings.len().saturating_sub(PAIRINGS_KEPT);
+        self.pairings.drain(..over);
+    }
+
+    /// Whether the two paired again since the device wrote down an end that
+    /// it says is of the pairings `ended`: it does not name the newest one
+    /// here, so it is not about that.
+    pub fn paired_since(&self, ended: &[String]) -> bool {
+        self.is_paired()
+            && self.pairings.last().is_some_and(|n| !ended.contains(n))
+            // Must-fail control (tests only): the word ends whatever is there.
+            && !cfg!(mousse_control = "end-names-no-pairing")
+    }
+
     /// The record to call the device with once more, to tell it that the
     /// pairing ended. `None` while something links it (an account's
     /// connection carries the message), while its removal is still under
@@ -471,11 +501,19 @@ impl PeerStateRecord {
         if self.is_linked() || self.unpair_intent.is_some() {
             return None;
         }
+        let mut routes = ended.routes.clone();
+        if ended.told_at.is_some() {
+            // Told once: the setup of an `ssh` route is gone.
+            routes.retain(|_, r| r.ssh.is_none());
+            if routes.is_empty() && ended.membership.is_none() {
+                return None;
+            }
+        }
         Some(Self {
             paired: true,
             blocked: false,
             name: ended.name.clone(),
-            routes: ended.routes.clone(),
+            routes,
             last_route: ended.last_route.clone(),
             ways: ended.ways,
             ended: None,
@@ -641,11 +679,12 @@ impl PeerStateRecord {
     }
 
     /// Its grant here is `grant` from now on. A device that paired again
-    /// with it (`invited`) starts from every way.
-    fn add_grant(&mut self, grant: u64, invited: bool) {
-        if invited && self.is_linked() {
+    /// with it (`invitation`) starts from every way.
+    fn add_grant(&mut self, grant: u64, invitation: Option<&String>) {
+        if invitation.is_some() && self.is_linked() {
             self.start_from_every_way();
         }
+        self.note_pairing(invitation);
         self.grant = Some(grant);
         self.ended = None;
         self.nothing_over();
@@ -711,7 +750,7 @@ impl PeerStateRecord {
         self.routes
             .retain(|_, entry| entry.is_persistent_tombstone());
         // Generation floors (`peer_gen`, `route_gen`, `policy_gen`),
-        // `pairing_number`, and `refused_op_ids` on removed routes stay intact.
+        // `pairing_number`, `pairings`, and `refused_op_ids` on removed routes stay intact.
     }
 
     /// The pairing goes in both directions and the account's link stays:
@@ -870,6 +909,9 @@ pub struct PairedPeer {
     /// Its number, above every earlier pairing with the device
     /// ([`PeerStateLock::next_pairing_number`]).
     pub number: u64,
+    /// The invitation (hex) it was made with, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation: Option<String>,
     pub at: u64,
     /// Who named `routes` and `reached`.
     pub source: RouteSource,
@@ -901,8 +943,8 @@ pub struct GrantSeen {
     pub identity: String,
     pub grant: u64,
     pub name: String,
-    /// The device paired with an invitation of this computer for it.
-    pub invited: bool,
+    /// The invitation (hex) of the pairing it is from, if any.
+    pub invitation: Option<String>,
 }
 
 /// What links devices to this computer besides its own pairings, read
@@ -1945,6 +1987,7 @@ impl PeerStateLock<'_> {
         }
         record.peer_gen = record.peer_gen.saturating_add(1);
         record.pairing_number = Some(pairing.number);
+        record.note_pairing(pairing.invitation.as_ref());
         record.paired = true;
         record.nothing_over();
         record.name = Some(pairing.name.clone());
@@ -2251,7 +2294,7 @@ impl PeerStateLock<'_> {
             if record.unpair_intent.is_some() || record.grant == Some(seen.grant) {
                 continue;
             }
-            record.add_grant(seen.grant, seen.invited);
+            record.add_grant(seen.grant, seen.invitation.as_ref());
             if !record.paired {
                 record.name = Some(seen.name.clone());
             }
@@ -2322,6 +2365,18 @@ impl PeerStateLock<'_> {
             intend(record, block, EndedBy::Here, now);
             Ok(())
         })
+    }
+
+    /// The grant `seen` counts as the device's pairing from here on, before
+    /// it is committed: what ends the pairing ends it too.
+    pub fn count_grant(&self, seen: &GrantSeen) -> Result<(), PeerStateError> {
+        validate_identity(&seen.identity)?;
+        let mut peers = self.load()?;
+        let record = record_of(&mut peers, &seen.identity);
+        if record.unpair_intent.is_none() {
+            record.add_grant(seen.grant, seen.invitation.as_ref());
+        }
+        self.write(&peers)
     }
 
     /// The device was taken off the account here, as its member `endpoint`:
@@ -2790,6 +2845,7 @@ mod tests {
             name: "mac".into(),
             role: "owner".into(),
             number,
+            invitation: None,
             at: 10,
             source: RouteSource::Ticket,
             routes: Vec::new(),
@@ -2804,7 +2860,7 @@ mod tests {
                 identity: identity.into(),
                 grant,
                 name: "phone".into(),
-                invited: true,
+                invitation: Some("0a".repeat(16)),
             }],
             account_known: true,
             ..Sources::default()
@@ -4375,6 +4431,74 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The word about an end names the pairings that ended, by the
+    /// invitations both sides know them by. One made since is not among them,
+    /// whichever direction it was made in. Control `end-names-no-pairing`.
+    #[test]
+    fn a_word_names_the_pairings_that_ended() {
+        let dir = temp_dir("word-names");
+        let store = PeerStateStore::in_dir(&dir);
+        let id = peer_hex(0xf7);
+        let name = |n: u8| format!("{n:02x}").repeat(16);
+        let held = store.lock().unwrap();
+        let get = || held.get(&id).unwrap().unwrap();
+        let dials = |n: u8| {
+            let invitation = Some(name(n));
+            held.apply_pairing(&PairedPeer {
+                invitation,
+                ..pairing(&id, u64::from(n))
+            })
+            .unwrap()
+        };
+        let lets_in = |n: u8| {
+            let mut sources = granted(&id, u64::from(n));
+            sources.grants[0].invitation = Some(name(n));
+            held.settle(&sources).unwrap();
+        };
+        // One with no invitation has no name: the word may be about it.
+        held.settle(&{
+            let mut sources = granted(&id, 90);
+            sources.grants[0].invitation = None;
+            sources
+        })
+        .unwrap();
+        assert!(!get().paired_since(&[]));
+        assert!(dials(1));
+        lets_in(2);
+        // In either order: the two may have paired both ways at once.
+        for ended in [[name(1), name(2)], [name(2), name(1)]] {
+            assert!(!get().paired_since(&ended));
+        }
+        assert!(get().paired_since(&[name(1)]));
+        assert!(get().paired_since(&[]));
+        assert!(dials(3));
+        assert!(get().paired_since(&[name(1), name(2)]));
+        // Paired back with the same invitation: the same pairing.
+        lets_in(3);
+        assert_eq!(get().pairings, [name(1), name(2), name(3)]);
+        // The names stay with the floors, and end nothing once it ended.
+        held.intend_unpair(&id, false, 20).unwrap();
+        drop(held);
+        store
+            .replay_unpair(&id, &mut RecordingEffects::default())
+            .unwrap();
+        let record = store.get(&id).unwrap().unwrap();
+        assert_eq!(record.pairings.len(), 3);
+        assert!(!record.paired_since(&[]));
+        let held = store.lock().unwrap();
+        for n in 4..=20 {
+            held.apply_pairing(&PairedPeer {
+                invitation: Some(name(n)),
+                ..pairing(&id, u64::from(n))
+            })
+            .unwrap();
+        }
+        let kept = held.get(&id).unwrap().unwrap().pairings;
+        assert_eq!((kept.len(), kept.last()), (PAIRINGS_KEPT, Some(&name(20))));
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The addresses a device says it has replace those it said before, and
     /// nothing else: not what the owner typed, removed or disabled. Controls
     /// `device-route-stays` and `device-undoes-removal`.
@@ -4693,7 +4817,7 @@ mod tests {
         sources.account.clear();
         assert_eq!(settle(&sources).ways, lan);
         sources.grants[0].grant = 8;
-        sources.grants[0].invited = false;
+        sources.grants[0].invitation = None;
         assert_eq!(settle(&sources).ways, lan, "a pairing back");
         let held = store.lock().unwrap();
         held.apply_pairing(&PairedPeer {
@@ -4705,7 +4829,7 @@ mod tests {
         drop(held);
         // The device pairs here again with an invitation.
         sources.grants[0].grant = 9;
-        sources.grants[0].invited = true;
+        sources.grants[0].invitation = Some("0b".repeat(16));
         let now = settle(&sources);
         assert_eq!(now.ways, WaySet::ALL);
         assert!(now.policy_gen > set.policy_gen);

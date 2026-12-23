@@ -642,3 +642,311 @@ fn a_crash_once_named_addresses_are_saved_keeps_them() {
         (&json!("device"), &json!("active"))
     );
 }
+
+/// How a device pairs again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Again {
+    /// Pair with IP: `join.direct` with an address and a code.
+    Address,
+    /// The QR or a link: `join` with a ticket.
+    Ticket,
+}
+
+/// How the pairing before it ended on the host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// `peer.unpair` on the host, unheard.
+    OneSide,
+    /// `peer.unpair` on both, unheard by either.
+    BothSides,
+    /// `grant.revoke_local` on the host, which cannot call the device.
+    RevokeLocal,
+    /// `peer.unpair` on the host, heard by a refusal: the host keeps the end
+    /// for a day more.
+    ToldByRefusal,
+}
+
+/// Between a device let in and the device records that say so: after a commit,
+/// and after an enrollment with a ticket.
+const LET_IN: [&str; 2] = ["records-follow", "enrolled-follow"];
+
+/// A computer that holds at the points `at` (`MOUSSE_HELPER_TEST_HOLD`), from
+/// [`Hold::arm`] on.
+struct Hold {
+    dir: std::path::PathBuf,
+    hook: String,
+}
+
+impl Hold {
+    fn new(of: &Computer, at: &[&str]) -> Self {
+        let dir = of.app.dir.join("hold");
+        let at = at
+            .iter()
+            .map(|point| format!("{point}={}", dir.join(point).display()));
+        let hook = at.collect::<Vec<_>>().join(",");
+        Self { dir, hook }
+    }
+
+    fn hooks(&self) -> [(&str, &Path); 1] {
+        [("MOUSSE_HELPER_TEST_HOLD", Path::new(&self.hook))]
+    }
+
+    fn arm(&self) {
+        std::fs::create_dir(&self.dir).unwrap();
+    }
+
+    fn reached(&self) -> bool {
+        std::fs::read_dir(&self.dir).unwrap().next().is_some()
+    }
+
+    fn release(&self) {
+        std::fs::remove_dir_all(&self.dir).unwrap();
+    }
+}
+
+/// `b` pairs with `a` again, whose owner allows it: the join's request.
+fn allow_again(a: &mut Computer, b: &mut Computer, how: Again) -> u64 {
+    let (invite, join) = match how {
+        Again::Ticket => {
+            let invite = a.app.call("invite.create", json!({"way": "lan"}));
+            let join = json!({"ticket": invite["uri"], "pinned": true});
+            (invite, b.app.start("join", join))
+        }
+        Again::Address => {
+            let direct = json!({"kind": "direct", "way": "lan"});
+            let invite = a.app.call("invite.create", direct);
+            let join = json!({"address": invite["address"], "code": invite["code"]});
+            (invite, b.app.start("join.direct", join))
+        }
+    };
+    let asked = |m: &Value| m["invitation"] == invite["invitation"];
+    let request = a.app.event("approval", asked)["request"].clone();
+    let yes = json!({"request": request, "yes": true});
+    a.app.call("approval.answer", yes);
+    join
+}
+
+/// [`allow_again`], until it is done.
+fn join_again(a: &mut Computer, b: &mut Computer, how: Again) {
+    let join = allow_again(a, b, how);
+    let joined = b.app.reply(join);
+    assert!(joined.get("error").is_none(), "{how:?}: {joined}");
+}
+
+/// Journey: the pairing ended on the host as `end` says, and the device pairs
+/// with it again. The word about the old end does not touch the new pairing,
+/// although the host still has it when the new connection is up: both list the
+/// other, also after a restart of both. `restarted`: the host started again
+/// between the end and the pairing.
+fn pairs_again_after(end: End, how: Again, restarted: bool) {
+    let what = format!("{end:?} {how:?} restarted: {restarted}");
+    let tag = format!("w{}{}{}", end as u8, how as u8, u8::from(restarted));
+    let mut a = Computer::new(&tag, "hostA");
+    let mut b = Computer::new(&tag, "peerB");
+    let hold = Hold::new(&a, &LET_IN);
+    let hooks = hold.hooks();
+    a.restart_with(&hooks);
+    let (a_id, b_id) = (a.id(), b.id());
+    pair_apps(&mut a.app, &mut b.app);
+    if matches!(end, End::OneSide | End::BothSides) {
+        pair_apps(&mut b.app, &mut a.app);
+        both_connected(&mut a, &mut b);
+    }
+    let nowhere = "tcp://127.0.0.1:9";
+    if end != End::ToldByRefusal {
+        // The network between them is cut.
+        set_routes(&mut b.app, &a_id, &[nowhere]);
+        b.restart();
+        if end != End::RevokeLocal {
+            set_routes(&mut a.app, &b_id, &[nowhere]);
+        }
+        a.restart_with(&hooks);
+    }
+    match end {
+        End::OneSide | End::BothSides => {
+            assert_eq!(unpair(&mut a, &b_id)["state"], "waiting", "{what}");
+            if end == End::BothSides {
+                assert_eq!(unpair(&mut b, &a_id)["state"], "waiting", "{what}");
+            }
+        }
+        End::RevokeLocal => {
+            let grant = grant_row(&mut a.app, &b_id)["grant"].clone();
+            a.app.call("grant.revoke_local", json!({"grant": grant}));
+        }
+        End::ToldByRefusal => {
+            until("B is connected to A", || b.connected_to(&a_id));
+            unpair(&mut a, &b_id);
+            until("B heard of it", || lists_nothing(&mut b));
+            until("A knows that", || still_to_tell(&mut a).is_empty());
+        }
+    }
+    let untold = if end == End::ToldByRefusal { 0 } else { 1 };
+    if restarted {
+        a.restart_with(&hooks);
+    }
+    assert_eq!(still_to_tell(&mut a).len(), untold, "{what}");
+
+    let ends = |at: &Computer| at.app.events("peer.ended").len();
+    let before = (ends(&a), ends(&b));
+    hold.arm();
+    join_again(&mut a, &mut b, how);
+    until("the host is held", || hold.reached());
+    // Long enough for the host to say the old end several times.
+    std::thread::sleep(Duration::from_millis(1200));
+    // Neither side hears of an end, nor that the other knows of one. Control
+    // `old-end-told-to-new-pairing`.
+    assert_eq!((ends(&a), ends(&b)), before, "{what}: {}", b.app.err());
+    assert_eq!(b.only(&a_id)["paired"], true, "{what}");
+    hold.release();
+    for again in [false, true] {
+        if again {
+            a.restart();
+            b.restart();
+        }
+        until("B is connected to A", || b.connected_to(&a_id));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(b.only(&a_id)["paired"], true, "{what}");
+        assert!(a.only(&b_id)["grant"].is_u64(), "{what}");
+        assert!(b.connected_to(&a_id), "{what}");
+        assert_eq!(still_to_tell(&mut a), Vec::<String>::new(), "{what}");
+        assert_eq!(still_to_tell(&mut b), Vec::<String>::new(), "{what}");
+        let since = if again { (0, 0) } else { before };
+        assert_eq!((ends(&a), ends(&b)), since, "{what}");
+    }
+}
+
+#[test]
+fn paired_again_by_address_after_one_side_removed() {
+    for restarted in [false, true] {
+        pairs_again_after(End::OneSide, Again::Address, restarted);
+    }
+}
+
+#[test]
+fn paired_again_by_ticket_after_one_side_removed() {
+    for restarted in [false, true] {
+        pairs_again_after(End::OneSide, Again::Ticket, restarted);
+    }
+}
+
+#[test]
+fn paired_again_by_address_after_both_sides_removed() {
+    for restarted in [false, true] {
+        pairs_again_after(End::BothSides, Again::Address, restarted);
+    }
+}
+
+#[test]
+fn paired_again_by_ticket_after_both_sides_removed() {
+    for restarted in [false, true] {
+        pairs_again_after(End::BothSides, Again::Ticket, restarted);
+    }
+}
+
+#[test]
+fn paired_again_by_address_after_a_grant_was_revoked() {
+    for restarted in [false, true] {
+        pairs_again_after(End::RevokeLocal, Again::Address, restarted);
+    }
+}
+
+#[test]
+fn paired_again_by_ticket_after_a_grant_was_revoked() {
+    for restarted in [false, true] {
+        pairs_again_after(End::RevokeLocal, Again::Ticket, restarted);
+    }
+}
+
+#[test]
+fn paired_again_by_address_after_a_refusal_told_it() {
+    for restarted in [false, true] {
+        pairs_again_after(End::ToldByRefusal, Again::Address, restarted);
+    }
+}
+
+#[test]
+fn paired_again_by_ticket_after_a_refusal_told_it() {
+    for restarted in [false, true] {
+        pairs_again_after(End::ToldByRefusal, Again::Ticket, restarted);
+    }
+}
+
+/// Journey: the word about the old end is out already, and the device looks at
+/// it only after the two paired again. It names the pairing that ended, so the
+/// new one stands, also after a restart of both. Control
+/// `end-names-no-pairing`.
+#[test]
+fn a_word_read_after_pairing_again_ends_nothing() {
+    for how in [Again::Address, Again::Ticket] {
+        let (mut a, mut b) = pair(if how == Again::Address { "rd1" } else { "rd2" });
+        let (a_id, b_id) = (a.id(), b.id());
+        both_connected(&mut a, &mut b);
+        // A reaches B through a gate, and B does not reach A.
+        let gate = gate_to(&b.route());
+        set_routes(&mut a.app, &b_id, &[&gate.route]);
+        set_routes(&mut b.app, &a_id, &["tcp://127.0.0.1:9"]);
+        let hold = Hold::new(&b, &["inbound-up"]);
+        b.restart_with(&hold.hooks());
+        a.restart();
+        assert_eq!(unpair(&mut a, &b_id)["state"], "waiting", "{how:?}");
+        hold.arm();
+        gate.open();
+        until("A's call is there", || hold.reached());
+        // Long enough for A to say it.
+        std::thread::sleep(Duration::from_millis(500));
+        join_again(&mut a, &mut b, how);
+        until("B is connected to A", || b.connected_to(&a_id));
+        until("A lists B", || !peer_of(&mut a.app, &b_id).is_null());
+        hold.release();
+        std::thread::sleep(Duration::from_millis(800));
+        for again in [false, true] {
+            if again {
+                a.restart();
+                b.restart();
+            }
+            until("B is connected to A", || b.connected_to(&a_id));
+            assert_eq!(b.only(&a_id)["paired"], true, "{how:?}");
+            assert!(a.only(&b_id)["grant"].is_u64(), "{how:?}");
+            assert_eq!(b.app.events("peer.ended"), Vec::<Value>::new());
+            assert_eq!(still_to_tell(&mut a), Vec::<String>::new());
+        }
+    }
+}
+
+/// Journey: the owner let a device in by address and removes it at once,
+/// before its first stream has committed that. It is gone on both sides, also
+/// after a restart of both. `known`: the two were paired before. Control
+/// `provisional-outlives-removal`.
+#[test]
+fn a_device_removed_right_after_it_was_let_in_is_out() {
+    for known in [false, true] {
+        let tag = if known { "prov1" } else { "prov2" };
+        let mut a = Computer::new(tag, "hostA");
+        let mut b = Computer::new(tag, "peerB");
+        let (a_id, b_id) = (a.id(), b.id());
+        if known {
+            pair_apps(&mut a.app, &mut b.app);
+            until("B is connected to A", || b.connected_to(&a_id));
+        }
+        let hold = Hold::new(&b, &["direct-done-saved"]);
+        b.restart_with(&hold.hooks());
+        hold.arm();
+        let join = allow_again(&mut a, &mut b, Again::Address);
+        until("B has the answer", || hold.reached());
+        unpair(&mut a, &b_id);
+        hold.release();
+        b.app.reply(join);
+        for again in [false, true] {
+            if again {
+                a.restart();
+                b.restart();
+            }
+            until("both drop the other", || {
+                lists_nothing(&mut a) && lists_nothing(&mut b)
+            });
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(lists_nothing(&mut a), "known: {known}");
+            assert!(lists_nothing(&mut b), "known: {known}");
+        }
+    }
+}
