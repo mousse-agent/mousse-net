@@ -862,6 +862,8 @@ impl Shared {
             applog::line(format!("settling the device records failed: {e}"));
         }
         devices::close_ways_off(self);
+        // It may have taken an end back: the two paired again.
+        devices::drop_left_ssh(self);
         // It may have ended a pairing.
         self.ending.look();
     }
@@ -2570,17 +2572,12 @@ async fn tx_pump(
 async fn ssh_op(shared: Arc<Shared>, id: Value, op: String, map: Map<String, Value>) {
     let ssh = shared.ssh.clone();
     let events = shared.clone();
-    let mut done = ssh.handle(&op, &map, move |ev| events.event(ev)).await;
-    if op == "ssh.forget" && done.is_ok() {
-        // No device keeps a route through it.
+    let done = if op == "ssh.forget" {
         let id = map.get("route_id").and_then(Value::as_str).unwrap_or("");
-        if let Err(e) = devices::forget_ssh_route(&shared, &format!("ssh://mousse-{id}")) {
-            done = Err(crate::ssh::Fail {
-                error: "store_failed",
-                reason: e.to_string(),
-            });
-        }
-    }
+        devices::forget_ssh(&shared, id).map(|()| json!({}))
+    } else {
+        ssh.handle(&op, &map, move |ev| events.event(ev)).await
+    };
     if op == "ssh.trust" && done.is_ok() {
         // Every device that waited for this host's key is tried again.
         devices::ssh_trusted(

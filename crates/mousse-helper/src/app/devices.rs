@@ -746,6 +746,8 @@ fn add_device(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Res
 fn device_added(shared: &Shared, pin: &IdentityPublicKey) {
     crate::peer::crash_point("peer-added");
     paths::routes_changed(shared, pin);
+    // An end that was still to be told went with the new pairing.
+    drop_left_ssh(shared);
     shared.keep.kick(Kick::Reset(Some(*pin)));
 }
 
@@ -810,16 +812,20 @@ struct Bound<'a> {
     shared: &'a Shared,
     route_id: String,
     before: Option<SshRouteBinding>,
+    /// Only an ended pairing needed it before.
+    left: bool,
     kept: bool,
 }
 
 impl<'a> Bound<'a> {
     fn to(shared: &'a Shared, binding: &SshRouteBinding) -> Result<Self, crate::ssh::Fail> {
+        let left = shared.ssh.left().contains(&binding.route_id);
         let before = shared.ssh.rebind(&binding.route_id, Some(binding))?;
         Ok(Self {
             shared,
             route_id: binding.route_id.clone(),
             before,
+            left,
             kept: false,
         })
     }
@@ -832,7 +838,15 @@ impl<'a> Bound<'a> {
 impl Drop for Bound<'_> {
     fn drop(&mut self) {
         if !self.kept {
-            if let Err(e) = self.shared.ssh.rebind(&self.route_id, self.before.as_ref()) {
+            let undone = self
+                .shared
+                .ssh
+                .rebind(&self.route_id, self.before.as_ref())
+                .and_then(|_| match self.left {
+                    true => release_ssh(self.shared, &self.route_id),
+                    false => Ok(()),
+                });
+            if let Err(e) = undone {
                 applog::line(format!("undoing an ssh route failed: {}", e.reason));
             }
         }
@@ -1336,29 +1350,67 @@ fn left_routes(
 }
 
 /// Forget the `ssh` setup of the routes of `record` that `which` picks,
-/// unless another device uses it.
+/// unless it is still in use ([`release_ssh`]).
 fn drop_ssh(shared: &Shared, record: &PeerStateRecord, which: impl Fn(&str) -> bool) {
-    let ids: Vec<&String> = record
+    let ids = record
         .routes
         .iter()
         .filter(|(d, r)| r.status != RouteStatus::Removed && which(d))
-        .filter_map(|(_, r)| Some(&r.ssh.as_ref()?.route_id))
-        .collect();
-    if ids.is_empty() {
+        .filter_map(|(_, r)| Some(&r.ssh.as_ref()?.route_id));
+    for id in ids {
+        if let Err(e) = release_ssh(shared, id) {
+            applog::line(format!(
+                "dropping an ssh route's files failed: {}",
+                e.reason
+            ));
+        }
+    }
+}
+
+/// Forget the setup of the `ssh` route `id`, unless a device has the route.
+/// While a pairing that ended is still to be told over it, it only stops
+/// being any device's, and goes with that ([`drop_left_ssh`]).
+fn release_ssh(shared: &Shared, id: &str) -> Result<(), crate::ssh::Fail> {
+    let records = shared.peers().store().load().map_err(ssh_store_failed)?;
+    if records.iter().any(|r| uses_ssh(r, id)) {
+        return Ok(());
+    }
+    let mut to_tell = records.iter().flat_map(tells_over_ssh);
+    match to_tell.find(|b| b.route_id == id) {
+        Some(binding) => shared.ssh.leave(binding),
+        None => shared.ssh.forget(id),
+    }
+}
+
+/// Forget the `ssh` setups that only an ended pairing still needed, once
+/// none does: the device was told, or the two paired again.
+pub(super) fn drop_left_ssh(shared: &Shared) {
+    let left = shared.ssh.left();
+    if left.is_empty() {
         return;
     }
     let Ok(records) = shared.peers().store().load() else {
         return;
     };
-    for id in ids {
-        if !records.iter().any(|r| uses_ssh(r, id)) {
-            if let Err(e) = shared.ssh.forget(id) {
-                applog::line(format!(
-                    "dropping an ssh route's files failed: {}",
-                    e.reason
-                ));
-            }
+    for id in left {
+        let needed =
+            |r: &PeerStateRecord| uses_ssh(r, &id) || tells_over_ssh(r).any(|b| b.route_id == id);
+        if records.iter().any(needed) {
+            continue;
         }
+        if let Err(e) = shared.ssh.forget_left(&id) {
+            applog::line(format!(
+                "dropping an ssh route's files failed: {}",
+                e.reason
+            ));
+        }
+    }
+}
+
+fn ssh_store_failed(e: PeerStateError) -> crate::ssh::Fail {
+    crate::ssh::Fail {
+        error: "store_failed",
+        reason: e.to_string(),
     }
 }
 
@@ -1368,8 +1420,30 @@ fn uses_ssh(record: &PeerStateRecord, route_id: &str) -> bool {
     })
 }
 
+/// The `ssh` routes that telling the device of `record` that its pairing
+/// ended may take.
+fn tells_over_ssh(record: &PeerStateRecord) -> impl Iterator<Item = &SshRouteBinding> {
+    record
+        .ended
+        .iter()
+        .filter(|e| (e.can_dial || e.membership.is_some()) && e.told_at.is_none())
+        .filter(|e| e.ways.contains(Way::Ssh))
+        // Must-fail control (tests only): its setup goes with the device.
+        .filter(|_| !cfg!(mousse_control = "ended-ssh-dropped"))
+        .flat_map(|e| e.routes.values())
+        .filter_map(|r| r.ssh.as_ref())
+}
+
+/// `ssh.forget {route_id}`: no device has the route any more, and its setup
+/// goes ([`release_ssh`]).
+pub(super) fn forget_ssh(shared: &Arc<Shared>, id: &str) -> Result<(), crate::ssh::Fail> {
+    let id = crate::ssh::route_id(id)?;
+    forget_ssh_route(shared, &crate::ssh::address(&id)).map_err(ssh_store_failed)?;
+    release_ssh(shared, &id)
+}
+
 /// The `ssh` route `uri` was forgotten: no device keeps it.
-pub(super) fn forget_ssh_route(shared: &Arc<Shared>, uri: &str) -> Result<(), PeerStateError> {
+fn forget_ssh_route(shared: &Arc<Shared>, uri: &str) -> Result<(), PeerStateError> {
     let using: Vec<PeerStateRecord> = shared
         .peers()
         .listed()?
@@ -2138,7 +2212,8 @@ pub(super) fn recover(shared: &Arc<Shared>) {
 }
 
 /// Point every `ssh` setup where the records say: one a try left pointed
-/// elsewhere goes back, and one whose route was removed is dropped.
+/// elsewhere goes back, one whose route was removed is dropped, and so is one
+/// that was left for an end that was told.
 fn settle_ssh(shared: &Shared, records: &[PeerStateRecord]) {
     let mut seen = BTreeSet::new();
     for route in records.iter().flat_map(|r| r.routes.values()) {
@@ -2156,12 +2231,25 @@ fn settle_ssh(shared: &Shared, records: &[PeerStateRecord]) {
             }
         }
     }
+    for binding in records.iter().flat_map(tells_over_ssh) {
+        if seen.insert(binding.route_id.clone()) {
+            if let Err(e) = shared.ssh.leave(binding) {
+                applog::line(format!(
+                    "at start: the ssh route to tell a device over is not set up: {}",
+                    e.reason
+                ));
+            }
+        }
+    }
+    let left = shared.ssh.left();
     for binding in shared.ssh.bindings() {
         if seen.contains(&binding.route_id) {
             continue;
         }
         let address = crate::ssh::address(&binding.route_id);
-        let done = if records.iter().any(|r| r.routes.contains_key(&address)) {
+        let done = if left.contains(&binding.route_id)
+            || records.iter().any(|r| r.routes.contains_key(&address))
+        {
             shared.ssh.forget(&binding.route_id)
         } else {
             shared.ssh.rebind(&binding.route_id, None).map(|_| ())

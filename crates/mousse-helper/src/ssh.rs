@@ -24,7 +24,7 @@
 //! them against the fingerprint the owner confirmed and writes them; it
 //! never connects again.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -151,6 +151,10 @@ struct RouteFile {
     selector: Option<String>,
     #[serde(default)]
     shell: Option<String>,
+    /// No device has it any more: it goes once no ended pairing is still to
+    /// be told over it ([`Ssh::leave`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    leaving: bool,
 }
 
 /// A fetched host key: its type and base64 blob, as in `known_hosts`.
@@ -185,6 +189,8 @@ pub struct Ssh {
     /// record and the shared `known_hosts` are read, changed and written
     /// whole, so two requests at once must not interleave.
     files: Mutex<()>,
+    /// The routes whose file says `leaving`.
+    leaving: Mutex<BTreeSet<String>>,
     setup: Duration,
     reply_max: usize,
 }
@@ -193,7 +199,7 @@ impl Ssh {
     /// The routes in `<state_dir>/ssh`.
     pub fn new(state_dir: &Path) -> Self {
         let l = crate::limits::helper();
-        Self {
+        let ssh = Self {
             dir: state_dir.join(DIR),
             params: params(),
             window: Arc::new(SshWindow::new(
@@ -202,9 +208,31 @@ impl Ssh {
             )),
             kept: Mutex::new(HashMap::new()),
             files: Mutex::new(()),
+            leaving: Mutex::default(),
             setup: crate::limits::ms(l.ssh_setup_timeout_ms()),
             reply_max: usize::try_from(l.ssh_reply_max_bytes()).unwrap_or(usize::MAX),
-        }
+        };
+        let leaving = ssh.routes().filter(|(_, r)| r.leaving).map(|(id, _)| id);
+        ssh.leaving_lock().extend(leaving);
+        ssh
+    }
+
+    /// Every route set up here.
+    fn routes(&self) -> impl Iterator<Item = (String, RouteFile)> + '_ {
+        std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let id = route_id(name.to_str()?.strip_suffix(".json")?).ok()?;
+                let route = self.route(&id).ok()?;
+                Some((id, route))
+            })
+    }
+
+    fn leaving_lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.leaving.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Answer one request in [`OPS`]. `event` hears window waits
@@ -258,11 +286,6 @@ impl Ssh {
                 };
                 let (reply, shell) = self.run(&id, &Value::Object(request), &event).await?;
                 Ok(json!({ "reply": reply, "shell": shell.name() }))
-            }
-            "ssh.forget" => {
-                let id = route_id(str_field("route_id").unwrap_or(""))?;
-                self.forget(&id)?;
-                Ok(json!({}))
             }
             other => Err(fail("unknown_op", format!("unknown op {other:?}"))),
         }
@@ -415,10 +438,9 @@ impl Ssh {
                 .as_ref()
                 .filter(|_| same)
                 .and_then(|b| b.shell.clone()),
+            leaving: false,
         };
-        let meta = to_versioned(ROUTE_VERSION, &route).map_err(|e| fail("store_failed", e))?;
-        write_atomic(&self.meta_path(&id), &meta)
-            .map_err(|e| fail("store_failed", e.to_string()))?;
+        self.write_route(&held, &id, &route)?;
         let pinned = if same {
             self.pinned_key(&id).is_some()
         } else {
@@ -728,12 +750,65 @@ impl Ssh {
         })
     }
 
-    /// `ssh.forget {route_id}`: the route's config, record, pin and kept
-    /// key go.
+    /// Write route `id`'s record. The caller holds the files lock.
+    fn write_route(
+        &self,
+        _held: &std::sync::MutexGuard<'_, ()>,
+        id: &str,
+        route: &RouteFile,
+    ) -> Result<(), Fail> {
+        let meta = to_versioned(ROUTE_VERSION, route).map_err(|e| fail("store_failed", e))?;
+        write_atomic(&self.meta_path(id), &meta)
+            .map_err(|e| fail("store_failed", e.to_string()))?;
+        let mut leaving = self.leaving_lock();
+        if route.leaving {
+            leaving.insert(id.to_owned());
+        } else {
+            leaving.remove(id);
+        }
+        Ok(())
+    }
+
+    /// The route's config, record, pin and kept key go.
     pub fn forget(&self, id: &str) -> Result<(), Fail> {
+        self.forget_held(&self.files_lock(), id)
+    }
+
+    /// [`Ssh::forget`], unless the route was set up anew since it was left
+    /// ([`Ssh::leave`]).
+    pub fn forget_left(&self, id: &str) -> Result<(), Fail> {
         let held = self.files_lock();
+        if !self.leaving_lock().contains(id) {
+            return Ok(());
+        }
+        self.forget_held(&held, id)
+    }
+
+    /// No device has the route of `binding` any more, and a pairing that
+    /// ended is still to be told over it. That is written down, so the route
+    /// goes in the end also when this helper stops first. Setting it up or
+    /// pointing it at a device again takes it back.
+    pub fn leave(&self, binding: &SshRouteBinding) -> Result<(), Fail> {
+        let held = self.files_lock();
+        let id = &binding.route_id;
+        let mut route = self.route(id)?;
+        if route.leaving && bound_to(id, &route).as_ref() == Some(binding) {
+            return Ok(());
+        }
+        route.selector = Some(binding.selector.clone());
+        route.shell = Some(binding.shell.clone());
+        route.leaving = true;
+        self.write_route(&held, id, &route)
+    }
+
+    /// The routes that were left ([`Ssh::leave`]).
+    pub fn left(&self) -> Vec<String> {
+        self.leaving_lock().iter().cloned().collect()
+    }
+
+    fn forget_held(&self, held: &std::sync::MutexGuard<'_, ()>, id: &str) -> Result<(), Fail> {
         self.kept_lock().remove(id);
-        self.write_pin_held(&held, id, None)?;
+        self.write_pin_held(held, id, None)?;
         for path in [self.conf_path(id), self.meta_path(id)] {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -741,6 +816,7 @@ impl Ssh {
                 Err(e) => return Err(fail("store_failed", e.to_string())),
             }
         }
+        self.leaving_lock().remove(id);
         Ok(())
     }
 
@@ -807,31 +883,23 @@ impl Ssh {
         id: &str,
         to: Option<&SshRouteBinding>,
     ) -> Result<Option<SshRouteBinding>, Fail> {
-        let _held = self.files_lock();
+        let held = self.files_lock();
         let mut route = self.route(id)?;
         let before = bound_to(id, &route);
-        if before.as_ref() == to {
+        if before.as_ref() == to && !route.leaving {
             return Ok(before);
         }
         route.selector = to.map(|b| b.selector.clone());
         route.shell = to.map(|b| b.shell.clone());
-        let meta = to_versioned(ROUTE_VERSION, &route).map_err(|e| fail("store_failed", e))?;
-        write_atomic(&self.meta_path(id), &meta)
-            .map_err(|e| fail("store_failed", e.to_string()))?;
+        route.leaving = false;
+        self.write_route(&held, id, &route)?;
         Ok(before)
     }
 
     /// The routes pointed at a remote profile now.
     pub fn bindings(&self) -> Vec<SshRouteBinding> {
-        std::fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let id = route_id(name.to_str()?.strip_suffix(".json")?).ok()?;
-                bound_to(&id, &self.route(&id).ok()?)
-            })
+        self.routes()
+            .filter_map(|(id, route)| bound_to(&id, &route))
             .collect()
     }
 
@@ -923,7 +991,7 @@ fn alias(id: &str) -> String {
 }
 
 /// A route id: 24 lowercase hex digits.
-fn route_id(text: &str) -> Result<String, Fail> {
+pub(crate) fn route_id(text: &str) -> Result<String, Fail> {
     if text.len() == ROUTE_ID_BYTES * 2
         && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {

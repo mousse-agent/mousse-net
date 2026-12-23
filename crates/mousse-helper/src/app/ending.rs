@@ -217,6 +217,7 @@ fn note_told(shared: &Shared, identity: &str, end: &EndName) {
     if let Err(e) = done {
         applog::line(format!("keeping that a device was told failed: {e}"));
     }
+    devices::drop_left_ssh(shared);
     shared.ending.through.send_modify(|n| *n += 1);
 }
 
@@ -455,6 +456,7 @@ fn known(shared: &Arc<Shared>, pin: &IdentityPublicKey, end: &EndName) -> bool {
         Ok(true) => {
             relay::forget_peer(shared, pin, paths::account_link(shared, pin));
             relay::refresh_allow(shared);
+            devices::drop_left_ssh(shared);
             applog::line(format!("{} knows that its pairing ended", short_id(pin)));
             shared.ending.through.send_modify(|n| *n += 1);
             shared.event(json!({

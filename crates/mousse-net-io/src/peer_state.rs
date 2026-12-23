@@ -501,11 +501,19 @@ impl PeerStateRecord {
         if self.is_linked() || self.unpair_intent.is_some() {
             return None;
         }
+        let mut routes = ended.routes.clone();
+        if ended.told_at.is_some() {
+            // Told once: the setup of an `ssh` route is gone.
+            routes.retain(|_, r| r.ssh.is_none());
+            if routes.is_empty() && ended.membership.is_none() {
+                return None;
+            }
+        }
         Some(Self {
             paired: true,
             blocked: false,
             name: ended.name.clone(),
-            routes: ended.routes.clone(),
+            routes,
             last_route: ended.last_route.clone(),
             ways: ended.ways,
             ended: None,
