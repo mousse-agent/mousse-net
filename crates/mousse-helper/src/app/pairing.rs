@@ -1033,8 +1033,10 @@ async fn join(
             match shared.add_outbound(conn, gen, fields) {
                 Ok(no) => {
                     if let Some(route) = via {
-                        shared.set_via(no, route);
+                        shared.set_via(no, route, true);
                     }
+                    // From here on like any other path: it moves to a cheaper way.
+                    super::select::start(&shared, ticket.host_identity, no, gen);
                     json!({
                         "re": id,
                         "identity": hex(ticket.host_identity.as_bytes()),

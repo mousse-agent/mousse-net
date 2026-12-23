@@ -795,6 +795,52 @@ fn a_host_reached_over_the_tailnet_moves_to_the_lan_and_back() {
     );
 }
 
+/// The path Pair with IP paired over looks for a cheaper way too, like any
+/// dialled one: paired at a tailnet address, the host found on the LAN moves
+/// there without the first path having to end first.
+#[test]
+fn a_host_paired_by_ip_over_the_tailnet_moves_to_the_lan() {
+    let a_end = Endpoint::init("lnpa");
+    let b_end = Endpoint::init("lnpb");
+    let browse = b_end.dir.join("browse-hosts.txt");
+    std::fs::write(&browse, "").unwrap();
+    let mut a = a_end.app("hostA", &[]);
+    a.hello();
+    let a_route = route_of(&mut a);
+    let tail = forwarder(&a_route, Duration::ZERO);
+    let map = format!("{}=tailnet", tail.port);
+    let env = [
+        ("TEST_CLASS_MAP", map.as_str()),
+        ("KEEP_RETRY_FIRST_MS", "100"),
+        ("KEEP_RETRY_MAX_MS", "400"),
+        ("BROWSE_CACHE_MS", "0"),
+    ];
+    let raw = [("MOUSSE_HELPER_BROWSE_FILE", browse.as_path())];
+    let mut b = b_end.app_raw("peerB", &env, 0, &raw);
+    b.hello();
+    let invite = a.call("invite.create", json!({"kind": "direct", "way": "lan"}));
+    let address = tail.route.trim_start_matches("tcp://");
+    let join = b.start(
+        "join.direct",
+        json!({"address": address, "code": invite["code"]}),
+    );
+    let ask = a.event("approval", |m| m["invitation"] == invite["invitation"]);
+    a.call(
+        "approval.answer",
+        json!({"request": ask["request"], "yes": true}),
+    );
+    let joined = b.reply(join);
+    assert!(joined.get("error").is_none(), "{joined}");
+    let first = joined["conn"].as_u64().expect("the pairing connection");
+    let up = b.event("conn.up", |m| m["conn"] == first);
+    assert_eq!(up["route"]["class"], "tailnet", "{up}");
+    let lan = forwarder(&a_route, Duration::ZERO);
+    std::fs::write(&browse, lan.route.trim_start_matches("tcp://")).unwrap();
+    let reopen = b.event("path.reopen", |m| m["from"] == first);
+    let up = b.event("conn.up", |m| m["conn"] == reopen["conn"]);
+    assert_eq!(up["route"]["class"], "lan", "{up}");
+}
+
 /// A LAN that dropped its path is backed off (its health), so the redial
 /// takes the tailnet; the LAN is tried again once its backoff ends and
 /// takes over, as the cheapest healthy way.
