@@ -544,16 +544,11 @@ pub(super) fn publish_reached(
 ) -> Option<u64> {
     let pin = *conn.peer();
     let route = via.json();
-    let (last_route, relay, reached, joined) = match via {
-        Via::Local(used) => (Some(used.route), None, None, false),
+    let (last_route, relay, reached) = match via {
+        Via::Local(used) => (Some(used.route), None, None),
         Via::Relay(candidate) => {
             crate::peer::crash_point("relay-publish");
-            (
-                None,
-                Some(candidate.route),
-                candidate.reached,
-                candidate.joined,
-            )
+            (None, Some(candidate.route), candidate.reached)
         }
     };
     let role = super::pairing::role_text(&record.role);
@@ -571,7 +566,6 @@ pub(super) fn publish_reached(
                 network: Some(network),
                 via: relay,
                 reached,
-                joined,
                 last_route,
             },
             fields,

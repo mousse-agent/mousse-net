@@ -270,8 +270,6 @@ struct PathPublication {
     via: Option<mousse_net_core::relay_endpoint::RelayRoute>,
     /// The relay address that won the race, and when it was ready.
     reached: Option<(mousse_net_io::relay::RelayTarget, tokio::time::Instant)>,
-    /// Through a relay by `JOIN` ([`ConnEntry::joined`]).
-    joined: bool,
     last_route: Option<LocalRoute>,
 }
 
@@ -295,9 +293,6 @@ struct ConnEntry {
     /// Outbound through a relay: the address that won the race and when it
     /// was ready, so the relay dialer hears how the path ended.
     reached: Option<(mousse_net_io::relay::RelayTarget, tokio::time::Instant)>,
-    /// Outbound through a relay by `JOIN`, with the invitation: neither end
-    /// got an observe token, so a punch needs a leg of its own.
-    joined: bool,
     /// The class of its route as `conn.up` named it (`lan`, `tailnet`, ...).
     class: Option<String>,
     /// The exact route it was dialled on, as `conn.up` named it (`address`,
@@ -886,12 +881,10 @@ impl Shared {
         self.publish(conn, false, Some(gen), PathPublication::default(), fields)
     }
 
-    /// Note that outbound connection `no` runs through a relay route, and
-    /// whether it `joined` there ([`ConnEntry::joined`]).
-    fn set_via(&self, no: u64, route: mousse_net_core::relay_endpoint::RelayRoute, joined: bool) {
+    /// Note that outbound connection `no` runs through a relay route.
+    fn set_via(&self, no: u64, route: mousse_net_core::relay_endpoint::RelayRoute) {
         if let Some(entry) = lock(&self.core).conns.get_mut(&no) {
             entry.via = Some(route);
-            entry.joined = joined;
         }
     }
 
@@ -999,7 +992,6 @@ impl Shared {
                 offer: None,
                 via: path.via,
                 reached: path.reached,
-                joined: path.joined,
                 class: fields
                     .pointer("/route/class")
                     .and_then(Value::as_str)
