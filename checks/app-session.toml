@@ -10,7 +10,7 @@ targets = ["phone-to-desktop"]
 judge = "marker"
 app = true
 placeholder = "The native phone app-session client and its live desktop runner have yet to land in mousse-mobile."
-device_steps = "Pair the native caller with the pinned desktop build, identify it with deviceKind=phone, then check hello, list access, thread replay and RPC. Repeat with the invalid deadline control and require the check to detect the refusal."
+device_steps = "Pair the native caller with the pinned desktop build, identify it with deviceKind=phone, then check hello, the views of the lists and a thread, and RPC. Repeat with the invalid deadline control and require the check to detect the refusal."
 control = [
   { name = "invalid-deadline", breaks = "the phone caller sends zero as the RPC deadline for an exchange that should succeed", missing = "The live native caller runner must implement the deadline control." },
 ]

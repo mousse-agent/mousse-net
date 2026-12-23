@@ -58,41 +58,48 @@ and text come from the owning service.
 
 ## Lists and threads
 
-Call `routed.stream.open` with `{kind:"lists"}` or
-`{kind:"thread",threadId:…}`. The result gives `descriptor`, `subject`,
-`kind` and `head:{epoch,seq}`. The subject is the owner-side ID carried in
-record bodies (`mousse:lists` for lists). When the host lacks the lists
-stream, poll
-`routed.projects.list` and `routed.threads.list` for their respective arrays.
-Polling supplies neither live activity nor chat status. A permission refusal
-is distinct from an unsupported stream.
+What a caller shows of a host is a live view: the state of one subject once, then only what changed. The
+host keeps it in memory. Nothing of it is signed or stored.
 
-Open `mousse.sub` and send `{t:"subscribe",stream,after:{epoch,seq}}`
-using the descriptor's stream ID and the last installed cursor. Only
-nonnegative safe integers are valid cursor components. The host sends
-`subscribed` with `head` and `replayThrough`, zero or more `records`, then
-`caughtUp`. Further `records` arrive as the stream grows. A stale cursor
-produces `snapshotRequired` with the current `head`. Request `snapshot.get`
-on the same stream, collect `snapshot` pages at their common `target` until
-`done:true`, install them, then subscribe from that target. Each entry in a
-page's `records` array provides `epoch`, `seq`, and `recvTs`. Two parts per
-entry carry the signed event envelope bytes then its signature, in entry
-order. Apply the paired record trust rule below. Bot streams use `mousse.botsub`.
+Open `mousse.sub` and send `{"t":"view","kind":"lists"}` for the projects, threads and chats, or
+`{"t":"view","kind":"thread","threadId":"…"}` for one thread. A terminal is `kind:"terminal"` with
+`ptyId` and the `threadId` it belongs to (a bot's: `botId`). Each kind takes its own ids and no others.
+Close the stream to stop following. One stream carries one view.
 
-The signed envelopes for a display snapshot are
-`thread.snapshot.begin` ({threadId,snapshot,totalBytes,chunks,sha256}),
-followed by `thread.snapshot.chunk` ({threadId,snapshot,index,data}) and
-`thread.snapshot.end` ({threadId,snapshot,sha256}). Assemble the base64url
-chunks by zero-based index, check the total length and base64url SHA-256,
-then decode the JSON. The desktop caps display snapshots at 32 MiB.
-Durable updates use `thread.event` with body `{threadId,type,data}`.
-Live thread deltas carry this same body in the frame's `data`.
+The host answers with batches. A batch is one or more `batch` messages with the same `run` and `seq`, each
+with one binary part of at most 48 KiB. All but the last carry `more:true`. The parts joined are UTF-8 JSON,
+at most 32 MiB:
 
-A lists snapshot has `kind:"mousse.lists"`, `version:1`, and `projects`,
-`threads`, `status`, and `chats`. A thread snapshot carries `thread`,
-`messages`, `queue`, `pendingQuestions`, `activeTurn` and optional
-`turnState` and `earlier`. The thread stream starts with the newest window. Use `routed.thread.messages` with `threadId`, `before`
-and `limit` to read older messages. Return the `before` cursor exactly as supplied by the host. Keep owner IDs and merge by message ID.
+- with `full:true`, the whole state, which replaces what the caller holds;
+- otherwise an array of `{type,data}`, applied in order to what the caller holds. It can be empty.
+
+Apply a batch whole or not at all. The caller then has everything up to `run` and `seq`. To go on after a
+drop, or on a better path, open the view again with `"after":{"run":"…","seq":…}` from the last batch
+applied. The host sends what changed since, or the whole state when `run` is not its own or it no longer
+holds that far back. Leave out a batch with the same `run` and a lower `seq` than the caller holds. After a
+batch that cannot be applied, open the view again without `after`. The first batch is always sent, so an
+empty one says nothing was missed.
+
+Changes with the same subject replace each other while the caller is behind: a growing reply arrives as its
+whole message, the newest one only. One batch is on its way at a time.
+
+`{"t":"notice","type":"…"}` carries its JSON in parts the same way. A notice tells of something that
+happened (a subagent started, the list of tasks changed) and leaves no trace in the state, so one missed is
+not sent again. After a whole state, or after having been away, read again what the notices are about.
+
+`{"t":"end","error":{"code":"…"}}` closes a view the host does not let the caller follow, or no longer does.
+`stream_unknown` is also the answer for a thread that is private or does not exist. The host checks access
+when the view opens and before every batch and notice.
+
+The state of the lists is `{projects,threads,chats,bots,models?,devices?}`. Its changes are `lists.thread`
+(`{id,thread?}`, without `thread` when the thread left the lists), and `lists.projects`, `lists.chats`,
+`lists.bots`, `lists.models` and `lists.devices`, each with that part whole. Threads archived for more than
+30 days are not in it, nor is any thread below one.
+
+The state of a thread carries `thread`, `messages`, `queue`, `pendingQuestions`, `activeTurn` and optional
+`turnState` and `earlier`. It starts with the newest window. Use `routed.thread.messages` with `threadId`,
+`before` and `limit` to read older messages. Return the `before` cursor exactly as supplied by the host. Keep
+owner IDs and merge by message ID.
 An `earlier` cursor indicates older history. A transcript sync with
 `partial:true` updates only its supplied rows. An oversized routed reply
 can return `{ok:true,paged:{id,bytes,pages,sha256}}`. Fetch zero-based
@@ -100,21 +107,17 @@ indexes using `routed.page` with `{id,index}`, concatenate the decoded
 base64 `data` in order, and verify the length and hex SHA-256 before
 decoding the original JSON reply.
 
-A delivered `thread.message` or `thread.message-updated` carries `message`
+A `thread.message` or `thread.message-updated` carries `message`
 and replaces the row with that ID or inserts it. `thread.messages` carries
 `messages` and can explicitly replace the transcript with `replace:true`.
 `queue.updated` carries `items` and `questions.updated` carries `pending`.
-Turn lifecycle and metadata events refresh their corresponding fields. Live
-`delta` messages carry `data` and optional `key` outside the durable cursor.
-On a gap, reacquire the authoritative snapshot. Close private
-stream allocations with `routed.stream.close` using the same target parameters.
-Send `{t:"unsubscribe"}` to end just the subscription.
+Turn lifecycle and metadata changes refresh their corresponding fields.
 
 ## Send and human input
 
 Send text via `routed.orchestrator.send` with `threadId`, `content` and a
 stable `clientRequestId`. The reply acknowledges admission. Turn progress and
-output arrive through the thread stream.
+output arrive through the thread's view.
 
 For hosts advertising `send.open`, call `routed.send.open` with a stable
 `send` ID (`snd_…`), the unprefixed routed method name (such as `orchestrator.send`) and ordered `items` describing each value's
@@ -148,38 +151,15 @@ Provider-specific question and approval content is passed through that API.
 
 There is no lists feature in `mousse.hello`. Call `net.info` with `{}` on
 `mousse.rpc`. Its `routed` map uses unprefixed method names and integer
-versions. Use `routed["stream.open"]` to discover the lists stream. If a
-successful discovery reply lacks that entry, use the polling calls above.
-Once support is advertised, a refusal to open the stream is a refusal.
-Surface it without attempting polling as an alternative route to the data.
+versions. A host that cannot show live views does not know `view` and ends the stream.
 An older host can also return `forbidden` for an unknown method, so a refusal
 alone cannot establish that an advertised feature is missing.
 
-### Record trust
+### Transcript window and rows
 
-The desktop signs the exact record envelope bytes with its Ed25519 node key.
-The paired caller gets no binding for that signing key in this protocol.
-Accept records only on the live, pinned connection to the stream's owner,
-after checking the stream is bound to that pairing. Apply that check to
-snapshot and replay records alike. The signature bytes still occupy their
-part of the frame. Binding the signing key to the pairing remains open. The wire identity signer only accepts
-[typed records](wire.md#41-identity-key).
-Continue checking the snapshot subject, length and digest before installation.
-
-### Subscription cursors and rows
-
-Start a new stream in the positive epoch returned by the host. When starting
-with no installed rows, use that epoch and sequence zero to request history,
-and honor any snapshot requirement. Use a saved cursor only for state that
-was actually installed. In particular, the head from open describes the
-owner's state and is not evidence that the caller has installed it.
-
-The phone's transcript window uses an 8 MiB message budget and can contain
-more than 200 rows. The 200-row limit applies to the private desktop
-transcript window. The outer signed snapshot still has its own size cap.
-A growing message on the phone stream sends the whole projected row. Replace
-by message ID. Base-relative text appends are an optimization of the local GUI
-protocol and are not a phone stream update form.
+The whole state of a thread holds at most 200 messages and 16 MiB. A growing message sends the whole
+projected row. Replace by message ID. Base-relative text appends are an optimization of the local GUI
+protocol and are not a phone update form.
 
 ### Admissions and attachments
 
@@ -214,10 +194,9 @@ reads such a file back with `{threadId,path,offset?}` in pages of at most
 
 ### Bots
 
-Discover versions in `net.info.bots`. Open the device's bots feed with
-`bridge.bots.open` or a bot's chat stream with `bridge.bot.open` and
-`{botId}`. Make bot calls on `mousse.botrpc` and subscribe on
-`mousse.botsub`. The owner controls which device may reach which bot and
+Discover versions in `net.info.bots`. Follow the bots the device reaches with
+`{"t":"view","kind":"bots"}`, and one bot's chat with `{"t":"view","kind":"bot","botId":"…"}`, on
+`mousse.botsub`. Make bot calls on `mousse.botrpc`. The owner controls which device may reach which bot and
 at what access level. `bots.chat.send` requires Use access or higher and
 takes `{botId,text,clientRequestId}`. Reuse the ID when retrying the same
 message.
@@ -252,8 +231,8 @@ Include the displayed `runId` when sending Stop (`routed.orchestrator.abort`)
 or Steer (`routed.orchestrator.steer`), so a stale action cannot affect a
 replacement run. Both methods take an optional `runId`. Observe the action's reply and subsequent turn state.
 
-The model catalog revision is the opaque `models` string on private lists
-that supply it. Refresh the catalog when it changes. Thread settings have
+The model catalog revision is the opaque `models` string of the lists, when
+supplied. Refresh the catalog when it changes. Thread settings have
 a separate numeric `settingsRevision`. Pass it as `ifRevision` when the host advertises
 `routed.threads.setModel` version 2 or later or
 `routed.threads.setPermissionMode` version 3 or later. A stale
@@ -265,7 +244,7 @@ the guard to retry a stale edit.
 [`vectors/app-session/session.json`](vectors/app-session/session.json) contains
 hand-authored exchanges at the application stream boundary. `steps` are
 ordered caller and host messages. `partsHex` contains binary parts in order.
-`publishDelta` is a fixture action that drives the host and is never sent
-on the wire. The RPC results use a stub domain service. They illustrate framing and dispatch without specifying the full domain response schemas.
+`change` and `notice` are fixture actions that drive the host and are never sent
+on the wire; `fixture.view` is the state it serves and what changed before the caller asked. The RPC results use a stub domain service. They illustrate framing and dispatch without specifying the full domain response schemas.
 A `reset` case supplies a raw JSON header with a valid length prefix and
-expects a transport reset. Stubbed store records exercise framing only.
+expects a transport reset.
