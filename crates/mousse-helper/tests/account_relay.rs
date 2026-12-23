@@ -306,6 +306,77 @@ fn automatic_computer_manual_pairback_survives_sign_out() {
     assert_eq!(grant["receipt"], "ab".repeat(16));
 }
 
+/// A pairing that ended on one computer only: B let A in by a pairing and
+/// took that away, and A still holds its half. Both are on one account, so
+/// B lets A in under the account and lists the caller key derived from it,
+/// while A's own record says "paired". A's call through the hosted relay
+/// has to reach B all the same.
+#[test]
+fn a_pairing_left_on_one_computer_still_calls_through_the_hosted_relay() {
+    let fleet = Fleet::start(1);
+    let left = Endpoint::init("half-left");
+    let right = Endpoint::init("half-right");
+    let opts = [
+        ("ACCOUNT_COMPUTERS", "1"),
+        ("JOIN_PROOF_WAIT_MS", "1000"),
+        ("PLUS_SLOT_READ_SECS", "10"),
+    ];
+    let mut a = host_with(&fleet, &left, true, false, &opts);
+    let mut b = host_with(&fleet, &right, true, false, &opts);
+    let route = route_of(&mut b);
+    trust(&mut b, &mut a, &[&route]);
+    a.event("peer.keys", |m| m["identity"] == b.identity);
+    let paired = grant_row(&mut b, &a.identity);
+    b.call("grant.remove", json!({"grant": paired["grant"]}));
+    sign_in(&mut a, &fleet);
+    sign_in_count(&mut b, &fleet, 2);
+    until("B lets A in under the account", || {
+        b.call("grants.list", json!({}))["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["identity"] == a.identity && g["source"] == "account")
+    });
+    // By the relay only, as when A is away.
+    set_ways(&mut b, &a.identity, &["relay"]);
+    let row = grant_row(&mut b, &a.identity);
+    assert_eq!(row["relay"], "listed", "{row}");
+    let kept = peer_of(&mut a, &b.identity);
+    assert_ne!(kept, Value::Null, "A keeps its half");
+
+    // A finds B's relay in the slot B writes for it, and A's owner allows it.
+    let mut offered = Vec::new();
+    until("A reads B's directory slot", || {
+        let _ = a.request("dial", json!({"identity": b.identity}));
+        offered = a.events("peer.relay.offered");
+        !offered.is_empty()
+    });
+    a.call(
+        "peer.relay.allow",
+        json!({"identity": b.identity, "destination": offered[0]["destination"]}),
+    );
+
+    let up = a.wait("A reaches B through the relay", WAIT, |st| {
+        st.messages
+            .iter()
+            .find(|m| {
+                m["ev"] == "conn.up"
+                    && m["dir"] == "out"
+                    && m["identity"] == b.identity
+                    && m["route"]["kind"] == "relay"
+            })
+            .cloned()
+    });
+    let conn = up["conn"].as_u64().unwrap();
+    let h = a.open(conn, "mousse.rpc", "interactive");
+    a.send(h, b"hello", true);
+    let incoming = b.event("stream.incoming", |_| true);
+    let handle = incoming["handle"].as_u64().unwrap() as u32;
+    b.accept(handle);
+    b.credit(handle, 1 << 20);
+    assert_eq!(b.until_fin(handle, WAIT), b"hello");
+}
+
 #[test]
 fn automatic_computer_retries_a_lan_refusal_until_the_peer_is_ready() {
     let fleet = Fleet::start(1);

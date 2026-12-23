@@ -1332,9 +1332,15 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
     let Some(plus) = shared.engine.plus().cloned() else {
         return false;
     };
-    let Some(secret) = super::caller_pair_secret(shared, pin) else {
+    // The host writes the slot of the grant it holds for this device
+    // ([`super::caller_keys`]).
+    let secrets: Vec<_> = super::caller_pair_secret(shared, pin)
+        .into_iter()
+        .chain(super::other_account_secret(shared, pin))
+        .collect();
+    if secrets.is_empty() {
         return false;
-    };
+    }
     let key = hex(pin.as_bytes());
     // The first lookup often races the other computer publishing its
     // slot. Retry at the account poll cadence until a manifest arrives.
@@ -1357,13 +1363,18 @@ pub async fn from_slot(shared: &Shared, pin: &IdentityPublicKey) -> bool {
         }
         rt.slot_reads.insert(key, t);
     }
-    match crate::engine::mailbox::read_slot(&plus, pin, &secret).await {
-        Ok((manifest, _inbox)) => super::take_manifest(shared, pin, &manifest),
-        Err(e) => {
-            applog::line(format!("no manifest from the directory slot: {e}"));
-            false
+    let mut failed = None;
+    for secret in &secrets {
+        match crate::engine::mailbox::read_slot(&plus, pin, secret).await {
+            Ok((manifest, _inbox)) if super::take_manifest(shared, pin, &manifest) => return true,
+            Ok(_) => {}
+            Err(e) => failed = Some(e),
         }
     }
+    if let Some(e) = failed {
+        applog::line(format!("no manifest from the directory slot: {e}"));
+    }
+    false
 }
 
 #[cfg(test)]

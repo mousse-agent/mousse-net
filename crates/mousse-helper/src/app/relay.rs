@@ -1784,6 +1784,33 @@ fn caller_key(shared: &Shared, pin: &IdentityPublicKey) -> Result<Arc<RelayClien
     shared.relay.key(CALLER_KEY_INFO, &entry.salt)
 }
 
+/// The caller keys to call `pin` with, in order. The host lists the key of
+/// the grant it holds for this device, and this device cannot see which
+/// that is: the pairing may have ended there alone, and the account lets
+/// this device in instead. So a paired computer of the same account is also
+/// called with the key the account gives.
+fn caller_keys(
+    shared: &Shared,
+    pin: &IdentityPublicKey,
+) -> Result<Vec<Arc<RelayClientKey>>, String> {
+    let mut keys = vec![caller_key(shared, pin)?];
+    if let Some(pair) = other_account_secret(shared, pin) {
+        keys.push(Arc::new(RelayClientKey::new(
+            mousse_net_core::account::caller_key(&pair),
+        )));
+    }
+    Ok(keys)
+}
+
+/// The account's pair secret for the computer `pin`, when this device
+/// calls it as a paired one ([`caller_key`]).
+pub(super) fn other_account_secret(shared: &Shared, pin: &IdentityPublicKey) -> Option<PairSecret> {
+    if super::paths::automatic(shared, pin) {
+        return None;
+    }
+    shared.engine.account()?.listed_outgoing(pin)
+}
+
 /// The fingerprint of this device's caller key for `pin` (tests and
 /// `peers.list`).
 pub fn caller_fingerprint(shared: &Shared, pin: &IdentityPublicKey) -> Option<String> {
@@ -2246,29 +2273,36 @@ pub fn candidates(shared: &Shared, pin: &IdentityPublicKey) -> Vec<Candidate> {
     fresh
 }
 
-/// One raced attempt on one relay address: `CALL` with the caller key, or,
-/// when the relay does not admit it and the ticket's tag is still current,
-/// `JOIN` with the tag; then step 1 pinned to the host. `CALL` comes first
-/// because the host may list the key before this device stored the pair
-/// secret, and then holds the tag no more. Nothing is admitted into the
-/// host's session here. The host's own refusal ends the race; a relay that
-/// failed cools off in the dialer's pool.
+/// One raced attempt on one relay address: `CALL` with each caller key in
+/// turn ([`caller_keys`]), or, when the relay admits none and the ticket's
+/// tag is still current, `JOIN` with the tag; then step 1 pinned to the
+/// host. `CALL` comes first because the host may list the key before this
+/// device stored the pair secret, and then holds the tag no more. Nothing
+/// is admitted into the host's session here. The host's own refusal ends
+/// the race; a relay that failed cools off in the dialer's pool.
 async fn attempt(
     shared: &Shared,
     pin: &IdentityPublicKey,
-    (key, join_tag, class): (&RelayClientKey, Option<&[u8; 32]>, Class),
+    (keys, join_tag, class): (&[Arc<RelayClientKey>], Option<&[u8; 32]>, Class),
     target: &RelayTarget,
     deadline: tokio::time::Instant,
 ) -> Result<(Step1<WsPipe>, Option<ObserveToken>), Attempt<NetError>> {
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let route = &target.route;
-    let called = dial_call(&target.addr, route.relay, route.handle, key, class, left()).await;
+    // A refusal the relay delays past the dial's time ends in a timeout, so
+    // that goes on to the next key and to the tag too.
+    let not_admitted = |called: &Result<WsPipe, RelayError>| {
+        matches!(called, Err(RelayError::Unreachable | RelayError::Timeout))
+    };
+    let mut called = Err(RelayError::Unreachable);
+    for key in keys {
+        called = dial_call(&target.addr, route.relay, route.handle, key, class, left()).await;
+        if !not_admitted(&called) {
+            break;
+        }
+    }
     let pipe = match (called, join_tag) {
-        // A refusal the relay delays past the dial's time ends in a
-        // timeout, so that falls back to the tag too.
-        (Err(RelayError::Unreachable | RelayError::Timeout), Some(tag))
-            if class == Class::Interactive =>
-        {
+        (called, Some(tag)) if not_admitted(&called) && class == Class::Interactive => {
             dial_join(&target.addr, route.relay, route.handle, *tag, left()).await
         }
         (called, _) => called,
@@ -2477,7 +2511,7 @@ impl RelayTries {
                 .unwrap_or(NetError::Relay(RelayError::Unreachable)));
         }
         let entry = peer_entry(shared, pin).map_err(NetError::Store)?;
-        let key = caller_key(shared, pin).map_err(NetError::Store)?;
+        let keys = caller_keys(shared, pin).map_err(NetError::Store)?;
         let join_tag = entry
             .tag_is_current()
             .then(|| open_secret(shared, pin, SEALED_JOIN_TAG, entry.join_tag.as_deref()))
@@ -2502,7 +2536,7 @@ impl RelayTries {
                 .take()
                 .unwrap_or(NetError::Relay(RelayError::Unreachable)));
         }
-        let how = (&*key, join_tag.as_deref(), self.class);
+        let how = (&*keys, join_tag.as_deref(), self.class);
         let raced = dialer
             .race_targets(targets.clone(), budget, |t, deadline| async move {
                 attempt(shared, pin, how, &t, deadline).await

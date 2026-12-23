@@ -1107,6 +1107,17 @@ impl Account {
             .clone()
     }
 
+    /// [`Account::outgoing`] for a computer the list in force names,
+    /// whatever this computer lets it do here.
+    pub fn listed_outgoing(&self, identity: &IdentityPublicKey) -> Option<PairSecret> {
+        let key = hex(identity.as_bytes());
+        let listed = {
+            let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            status.members.iter().any(|m| m["identity"] == key)
+        };
+        listed.then(|| self.outgoing(identity)).flatten()
+    }
+
     /// The pair material of `clients`, as the verified list named them.
     fn pairs_for(&self, me: &Me, clients: &[MemberStatement]) -> Result<Vec<ClientPair>, Failure> {
         let agreement = self.agreement()?;

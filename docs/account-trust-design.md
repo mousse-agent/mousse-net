@@ -1139,8 +1139,11 @@ dials follow the same grant generation.
 
 Each direction uses §7.1 with the calling computer in the client position.
 The ordered identities, agreement keys and endpoint ids give each direction
-its own directory slot and relay caller key. Both machines publish their
-signed manifests. A peer needs no stored pairing or invitation. The existing
+its own directory slot and relay caller key. A computer that still holds a
+manual pairing with the other calls with the pairing's key first and then
+with this one, and looks in both slots: the pairing may have ended on the
+other computer alone, which then lists only the account's key. Both machines
+publish their signed manifests. A peer needs no stored pairing or invitation. The existing
 path selector tries discovered direct routes and the Plus relay. Automatic
 destination approval requires the local Plus fleet and respects removed
 routes. A disabled computer stops publishing updates and keeps its slot
