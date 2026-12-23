@@ -81,13 +81,17 @@ fn from_git(profile: &str) -> String {
     let Some(root) = git(&["rev-parse", "--show-toplevel"]) else {
         return format!("unknown+{profile}");
     };
-    // Build again when the commit, the index or any source changes.
-    for dir in ["--git-dir", "--git-common-dir"] {
-        if let Some(d) = git(&["rev-parse", "--path-format=absolute", dir]) {
-            let d = Path::new(&d);
-            println!("cargo:rerun-if-changed={}", d.join("HEAD").display());
-            println!("cargo:rerun-if-changed={}", d.join("index").display());
-            println!("cargo:rerun-if-changed={}", d.join("refs").display());
+    // Build again when this worktree's commit or index, or any source,
+    // changes. Not the shared `refs` folder: a commit or fetch in another
+    // worktree changes that too. A missing file would rerun every build.
+    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+    for item in ["HEAD", "logs/HEAD", "index"]
+        .into_iter()
+        .chain(branch.as_deref())
+    {
+        let path = git(&["rev-parse", "--path-format=absolute", "--git-path", item]);
+        if let Some(path) = path.filter(|p| Path::new(p).exists()) {
+            println!("cargo:rerun-if-changed={path}");
         }
     }
     let root = Path::new(&root);
@@ -95,6 +99,8 @@ fn from_git(profile: &str) -> String {
         println!("cargo:rerun-if-changed={}", root.join(item).display());
     }
     let status = git(&[
+        // Never write the index: it is watched above.
+        "--no-optional-locks",
         "-C",
         &root.display().to_string(),
         "status",
