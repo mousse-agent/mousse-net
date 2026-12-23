@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use mousse_net_core::relay::machine::{close, ConnId, IpKey, Now, Output, Relay, RelayConfig};
-use mousse_net_core::relay::{Class, RelayId, RelayLimits, RelayMessage};
+use mousse_net_core::relay::{Class, RelayId, RelayLimits, RelayMessage, WireBytes};
 use mousse_net_core::relay_hosted::{BootRecord, Hosted};
 use mousse_net_core::time::UnixTime;
 use mousse_net_io::clock::{Clock, SystemClock};
@@ -38,7 +38,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
-use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::tungstenite::{self, Bytes, Message};
 use tokio_tungstenite::WebSocketStream;
 
 use crate::egress::Egress;
@@ -47,14 +47,37 @@ use crate::{os_rng, tls, upgrade, OsRng};
 
 type Ws = WebSocketStream<BufReader<Box<dyn crate::Io>>>;
 
-/// A binary message for a connection's writer. `permits` go back to this
-/// connection's queue once written (forwarded peer bytes); `control` marks
-/// a relay message, counted against `RELAY_CONTROL_QUEUE_MESSAGES`.
-struct Cmd {
-    bytes: mousse_net_core::relay::WireBytes,
-    class: Class,
-    permits: usize,
-    control: bool,
+/// Peer messages waiting for the same connection go out in one write while
+/// they fit in this many bytes with their headers: one TLS record and one
+/// system call, however many there are. A longer message goes alone.
+const WRITE_BATCH_BYTES: usize = 16 * 1024;
+
+/// The longest header of a WebSocket message that fits in a batch.
+const BATCHED_HEADER_BYTES: usize = 4;
+
+/// A binary message for a connection's writer.
+enum Cmd {
+    /// A relay message, counted against `RELAY_CONTROL_QUEUE_MESSAGES`.
+    /// Wiped on drop.
+    Control(WireBytes),
+    /// Forwarded peer bytes, which the peers encrypted to each other.
+    /// `permits` go back to this connection's queue once written.
+    Peer {
+        bytes: Bytes,
+        class: Class,
+        permits: usize,
+    },
+}
+
+impl Cmd {
+    /// What it takes of a batch.
+    fn batched_len(&self) -> usize {
+        BATCHED_HEADER_BYTES
+            + match self {
+                Cmd::Control(bytes) => bytes.len(),
+                Cmd::Peer { bytes, .. } => bytes.len(),
+            }
+    }
 }
 
 struct ConnHandle {
@@ -221,7 +244,13 @@ impl Shared {
 
     /// Carry out `outs` in order, under the core lock. `payload` is the
     /// peer message of a `Forward`, with the queue permits it took.
-    fn execute(&self, core: &mut Core, outs: Vec<Output>, mut payload: Option<(Vec<u8>, usize)>) {
+    fn execute(&self, core: &mut Core, outs: Vec<Output>, mut payload: Option<(Bytes, usize)>) {
+        // Forwarding only moves waits later (the circuit's idle time), so
+        // the timer need not look at every connection again for it. No
+        // output at all is no such sign: a refused call only sets its
+        // deadline.
+        let only_forwards =
+            !outs.is_empty() && outs.iter().all(|o| matches!(o, Output::Forward { .. }));
         // Connections whose control queue is full; closed after these outputs.
         let mut full = Vec::new();
         for out in outs {
@@ -236,12 +265,7 @@ impl Shared {
                             continue;
                         }
                         h.control.fetch_add(1, Ordering::Relaxed);
-                        let _ = h.tx.send(Cmd {
-                            bytes: message,
-                            class: Class::Interactive,
-                            permits: 0,
-                            control: true,
-                        });
+                        let _ = h.tx.send(Cmd::Control(message));
                     }
                 }
                 Output::Close { conn, code } => {
@@ -273,11 +297,10 @@ impl Shared {
                     if let (Some((bytes, permits)), Some(h)) = (payload.take(), core.conns.get(&to))
                     {
                         let class = h.peer.map(|(_, c)| c).unwrap_or(Class::Interactive);
-                        let _ = h.tx.send(Cmd {
-                            bytes: bytes.into(),
+                        let _ = h.tx.send(Cmd::Peer {
+                            bytes,
                             class,
                             permits,
-                            control: false,
                         });
                     }
                 }
@@ -325,7 +348,9 @@ impl Shared {
         {
             self.report_wake.notify_one();
         }
-        self.wake.notify_one();
+        if !only_forwards {
+            self.wake.notify_one();
+        }
     }
 
     /// A durable change to the lists. A relay that cannot write its state
@@ -792,6 +817,8 @@ async fn reader(
     stop: Arc<Notify>,
     resume: Arc<Notify>,
 ) {
+    // The other leg's queue, once spliced. It stays the same from then on.
+    let mut peer_queue = None;
     loop {
         let next = tokio::select! {
             _ = stop.notified() => return,
@@ -799,7 +826,7 @@ async fn reader(
         };
         let close_with = match next {
             Some(Ok(Message::Binary(bytes))) => {
-                if !on_message(shared, conn, bytes.to_vec(), &stop, &resume).await {
+                if !on_message(shared, conn, bytes, &mut peer_queue, &stop, &resume).await {
                     return;
                 }
                 continue;
@@ -830,19 +857,21 @@ async fn reader(
 async fn on_message(
     shared: &Shared,
     conn: ConnId,
-    bytes: Vec<u8>,
+    bytes: Bytes,
+    peer_queue: &mut Option<Arc<Semaphore>>,
     stop: &Notify,
     resume: &Notify,
 ) -> bool {
     // A spliced leg forwards; take queue room on the other leg first, so a
     // slow reader stops this one (TCP pushes back on the sender).
-    let peer_queue = {
+    if peer_queue.is_none() {
         let core = shared.core.lock().expect("core");
-        core.conns
+        *peer_queue = core
+            .conns
             .get(&conn)
             .and_then(|h| h.peer)
-            .and_then(|(peer, _)| core.conns.get(&peer).map(|p| p.queue.clone()))
-    };
+            .and_then(|(peer, _)| core.conns.get(&peer).map(|p| p.queue.clone()));
+    }
     let Some(queue) = peer_queue else {
         let mut guard = shared.core.lock().expect("core");
         let core = &mut *guard;
@@ -876,6 +905,12 @@ async fn on_message(
         shared.execute(core, outs, None);
         return true;
     };
+    // A copy of its own size: `bytes` is part of the read buffer, and a queued
+    // message must not keep more memory than the permits it takes.
+    let bytes = {
+        let shared_buffer = bytes;
+        Bytes::copy_from_slice(&shared_buffer)
+    };
     let want = bytes.len().min(shared.limits.queue_bytes() as usize).max(1);
     let permits = match queue.acquire_many(want as u32).await {
         Ok(p) => {
@@ -898,7 +933,7 @@ async fn on_message(
                 return false;
             }
             let now = shared.now();
-            let len = bytes.as_ref().map_or(0, Vec::len);
+            let len = bytes.as_ref().map_or(0, Bytes::len);
             let outs = core.relay.data(conn, len, now, &mut core.rng);
             let forwarded = outs.iter().any(|o| matches!(o, Output::Forward { .. }));
             let wait = outs.iter().find_map(|o| match o {
@@ -979,26 +1014,90 @@ enum Sent {
     Stuck,
 }
 
-async fn write_one(
-    shared: &Shared,
-    sink: &mut SplitSink<Ws, Message>,
-    cmd: Cmd,
-    control: &AtomicUsize,
-    wait: Duration,
-) -> Sent {
-    if cmd.control {
-        control.fetch_sub(1, Ordering::Relaxed);
+/// What the writer sends next: the first message waiting and, when it is
+/// peer bytes, those behind it that fit in one write.
+struct Batch {
+    cmds: Vec<Cmd>,
+    /// Taken from the queue, but not part of this batch.
+    next: Option<Cmd>,
+}
+
+impl Batch {
+    fn fill(&mut self, first: Cmd, rx: &mut mpsc::UnboundedReceiver<Cmd>) {
+        let mut len = first.batched_len();
+        let mut more = matches!(first, Cmd::Peer { .. });
+        self.cmds.push(first);
+        while more && len < WRITE_BATCH_BYTES {
+            let Ok(cmd) = rx.try_recv() else {
+                break;
+            };
+            len += cmd.batched_len();
+            if matches!(cmd, Cmd::Peer { .. }) && len <= WRITE_BATCH_BYTES {
+                self.cmds.push(cmd);
+            } else {
+                self.next = Some(cmd);
+                more = false;
+            }
+        }
     }
-    shared.egress.take(cmd.bytes.len(), cmd.class).await;
-    // The one copy we hand over: the WebSocket library needs its own
-    // buffer, which it does not wipe (a `SPLICED` observe secret lives
-    // there until it is freed). `cmd.bytes` itself is wiped on drop, and
-    // nothing here logs a payload.
-    let payload = cmd.bytes.to_vec();
-    match tokio::time::timeout(wait, sink.send(Message::Binary(payload.into()))).await {
-        Ok(Ok(())) => Sent::Done,
-        Ok(Err(_)) => Sent::Broken,
-        Err(_) => Sent::Stuck,
+
+    /// The queue permits its messages hold.
+    fn permits(&self) -> usize {
+        self.cmds
+            .iter()
+            .map(|c| match c {
+                Cmd::Control(_) => 0,
+                Cmd::Peer { permits, .. } => *permits,
+            })
+            .sum()
+    }
+
+    /// Write its messages, in order.
+    async fn write(
+        &mut self,
+        shared: &Shared,
+        sink: &mut SplitSink<Ws, Message>,
+        control: &AtomicUsize,
+        wait: Duration,
+    ) -> Sent {
+        let (mut len, mut class) = (0, Class::Interactive);
+        for cmd in &self.cmds {
+            match cmd {
+                Cmd::Control(bytes) => {
+                    control.fetch_sub(1, Ordering::Relaxed);
+                    len += bytes.len();
+                }
+                // Every peer message to a connection is of its circuit's
+                // class.
+                Cmd::Peer {
+                    bytes, class: c, ..
+                } => {
+                    len += bytes.len();
+                    class = *c;
+                }
+            }
+        }
+        shared.egress.take(len, class).await;
+        let write = async {
+            for cmd in self.cmds.drain(..) {
+                let payload = match cmd {
+                    // The one copy we hand over: the WebSocket library needs
+                    // its own buffer, which it does not wipe (a `SPLICED`
+                    // observe secret lives there until it is freed).
+                    // `bytes` itself is wiped on drop, and nothing here logs
+                    // a payload.
+                    Cmd::Control(bytes) => Bytes::copy_from_slice(&bytes),
+                    Cmd::Peer { bytes, .. } => bytes,
+                };
+                sink.feed(Message::Binary(payload)).await?;
+            }
+            sink.flush().await
+        };
+        match tokio::time::timeout(wait, write).await {
+            Ok(Ok(())) => Sent::Done,
+            Ok(Err(_)) => Sent::Broken,
+            Err(_) => Sent::Stuck,
+        }
     }
 }
 
@@ -1013,29 +1112,41 @@ async fn writer(
 ) {
     let send_wait = Duration::from_millis(shared.limits.send_wait_ms());
     let linger = Duration::from_millis(shared.limits.close_linger_ms());
+    let mut batch = Batch {
+        cmds: Vec::new(),
+        next: None,
+    };
     // `None`: the connection ended without a close of the relay's own.
     let code = loop {
+        let next = batch.next.take();
         let cmd = tokio::select! {
             biased;
-            code = &mut close => break code.ok(),
-            cmd = rx.recv() => match cmd {
+            code = &mut close => {
+                batch.next = next;
+                break code.ok();
+            }
+            cmd = async { rx.recv().await }, if next.is_none() => match cmd {
                 Some(cmd) => cmd,
                 None => break None,
             },
+            else => unreachable!(),
         };
-        let permits = cmd.permits;
-        let write = write_one(&shared, &mut sink, cmd, &control, send_wait);
-        tokio::pin!(write);
-        // A close does not wait behind a blocked write: the write gets the
-        // close linger to finish, then the close goes ahead.
-        let (sent, closing) = tokio::select! {
-            biased;
-            sent = &mut write => (sent, None),
-            code = &mut close => {
-                let sent = tokio::time::timeout(linger, &mut write)
-                    .await
-                    .unwrap_or(Sent::Stuck);
-                (sent, Some(code.ok()))
+        batch.fill(cmd, &mut rx);
+        let permits = batch.permits();
+        let (sent, closing) = {
+            let write = batch.write(&shared, &mut sink, &control, send_wait);
+            tokio::pin!(write);
+            // A close does not wait behind a blocked write: the write gets
+            // the close linger to finish, then the close goes ahead.
+            tokio::select! {
+                biased;
+                sent = &mut write => (sent, None),
+                code = &mut close => {
+                    let sent = tokio::time::timeout(linger, &mut write)
+                        .await
+                        .unwrap_or(Sent::Stuck);
+                    (sent, Some(code.ok()))
+                }
             }
         };
         queue.add_permits(permits);
@@ -1061,9 +1172,10 @@ async fn writer(
     let _ = tokio::time::timeout(linger, async {
         // What was queued before the close goes out first (`REFUSED`, then
         // the close).
-        while let Ok(cmd) = rx.try_recv() {
-            let permits = cmd.permits;
-            let sent = write_one(&shared, &mut sink, cmd, &control, linger).await;
+        while let Some(cmd) = batch.next.take().or_else(|| rx.try_recv().ok()) {
+            batch.fill(cmd, &mut rx);
+            let permits = batch.permits();
+            let sent = batch.write(&shared, &mut sink, &control, linger).await;
             queue.add_permits(permits);
             if !matches!(sent, Sent::Done) {
                 return;
