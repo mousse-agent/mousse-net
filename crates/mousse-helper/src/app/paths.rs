@@ -1939,12 +1939,14 @@ fn refused(e: &NetError, shared: &Shared, pin: &IdentityPublicKey) -> bool {
         return reason.needs_owner();
     }
     // The other computer may still be loading its roster. While our
-    // automatic grant is live, use the bounded retry delay: its id need
-    // not change when the other computer becomes ready.
+    // automatic grant is live, or the account names a computer paired by
+    // hand here, use the bounded retry delay: nothing here need change when
+    // the other computer becomes ready.
     matches!(
         crate::peer::reason_of(e).as_str(),
         "not_authorized" | "grant_revoked"
     ) && !automatic(shared, pin)
+        && super::relay::other_account_secret(shared, pin).is_none()
 }
 
 /// Keep a path for calls to every paired host (§6). Runs from the first
