@@ -414,10 +414,10 @@ impl DirectStore {
                 };
                 DirectCompletion {
                     version: COMPLETION_VERSION,
-                    invitation,
                     route: route.uri(),
                     peer: PairedPeer {
                         number: crate::peer::next_number(&self.dir, held, &identity)?,
+                        invitation: Some(invitation.clone()),
                         identity,
                         name: paired.name.clone(),
                         role: paired.role.as_str().to_owned(),
@@ -427,6 +427,7 @@ impl DirectStore {
                         routes: vec![destination.clone()],
                         reached: Some(destination),
                     },
+                    invitation,
                 }
             }
         };

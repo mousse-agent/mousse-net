@@ -702,6 +702,7 @@ fn added_device(
             .to_owned(),
         // Taken under the lock it is stored under.
         number: 0,
+        invitation: None,
         at: crate::peer::now_secs(),
         source: RouteSource::PairbackOffered,
         routes,
@@ -1665,6 +1666,7 @@ impl UnpairEffects for Ending<'_> {
             .host
             .grants()
             .iter()
+            .chain(&self.shared.host.provisional_grants())
             .filter(|g| g.identity == self.pin && g.source == GrantSource::Local)
             .map(|g| g.id)
             .filter(|id| id.0 <= last)
@@ -1793,9 +1795,16 @@ fn end_device(
         .store()
         .get(&identity)
         .map_err(|e| state_error(id, e))?;
-    let known = before
-        .as_ref()
-        .is_some_and(|r| r.is_linked() || r.unpair_intent.is_some());
+    // Let in, and not committed yet: the pairing that is ended is that one.
+    // Must-fail control (tests only): it is not looked at, and commits.
+    let provisional = || {
+        let link = shared.host.provisional_link(&pin);
+        link.filter(|_| !cfg!(mousse_control = "provisional-outlives-removal"))
+    };
+    let known = provisional().is_some()
+        || before
+            .as_ref()
+            .is_some_and(|r| r.is_linked() || r.unpair_intent.is_some());
     if !known && !block {
         // Nothing to end; a join under way must still not bring it back.
         return forget(shared, id, &identity_only(&identity)).map(|_| false);
@@ -1807,6 +1816,9 @@ fn end_device(
     let begun = shared.peers().locked(|held| {
         // Which grant it is about is read from the host, not remembered.
         shared.peers().settle_first(held)?;
+        if let Some(seen) = provisional() {
+            held.count_grant(&seen)?;
+        }
         held.intend_unpair(&identity, block, crate::peer::now_secs())
     });
     written_down(shared, &pin, id, begun)?;

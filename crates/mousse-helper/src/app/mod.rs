@@ -1020,6 +1020,13 @@ impl Shared {
         mut fields: Value,
     ) -> Result<u64, Stale> {
         let identity = *conn.peer();
+        // Test hook: the connection is there, and not announced yet.
+        if inbound {
+            crate::peer::crash_point("inbound-up");
+        }
+        // Read now: the two may pair again before the connection's task
+        // runs, and what it hears is about the pairing before.
+        let record = self.record(&identity);
         // Pairing mutations take the peer store before the core lock.
         // Recheck and remember the reached route before announcing it.
         let held = (path.last_route.is_some() || path.via.is_some())
@@ -1197,7 +1204,7 @@ impl Shared {
             core.out.conn_event(no, &fields);
             core.out.json(&paths::changed_event(&identity));
             self.queued(&core);
-            tokio::spawn(conn_task(self.clone(), no, conn.clone(), inbound));
+            tokio::spawn(conn_task(self.clone(), no, conn.clone(), inbound, record));
             if agreed_at.is_none() {
                 // The peer's `HELLO` is still on its way: its agreement
                 // clears the refusal when it comes.
@@ -2312,12 +2319,17 @@ fn served_code(now: Option<bool>, bound: bool, suspended: bool) -> Option<ErrorC
 }
 
 /// Watch one connection: hand its peer's streams to the app (or refuse
-/// them), and report its end.
-async fn conn_task(shared: Arc<Shared>, no: u64, conn: Arc<Connection>, inbound: bool) {
+/// them), and report its end. `record`: the device's when it came up.
+async fn conn_task(
+    shared: Arc<Shared>,
+    no: u64,
+    conn: Arc<Connection>,
+    inbound: bool,
+    record: Option<PeerStateRecord>,
+) {
     // Inbound: the host opens engine streams only once the caller has
     // opened one.
     let (opened, opened_rx) = watch::channel(false);
-    let record = shared.record(conn.peer());
     let seen = record.as_ref().map(|r| (r.peer_gen, r.grant));
     if record.is_some_and(|r| r.ended.is_some()) {
         shared.ending.now(conn.peer());

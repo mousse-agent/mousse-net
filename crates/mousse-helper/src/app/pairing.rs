@@ -1322,6 +1322,8 @@ pub fn host_event(shared: &Arc<Shared>, event: HostEvent) {
                 short_id(&identity)
             ));
             super::relay::on_enrolled(shared, &invitation, grant.0);
+            // Test hook: enrolled, and the device records do not say so yet.
+            crate::peer::crash_point("enrolled-follow");
             // Listed before the app hears of it.
             shared.settle_peers();
             let mut st = state(shared);

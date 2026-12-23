@@ -26,6 +26,7 @@ control = [
   { name = "half-link-stays", breaks = "a record nothing links any more stays a listed device", env = { RUSTFLAGS = '--cfg mousse_control="half-link-stays"' } },
   { name = "timeout-hides-mismatch", breaks = "a time-out at a route hides that another device answers there", env = { RUSTFLAGS = '--cfg mousse_control="timeout-hides-mismatch"' } },
   { name = "late-end-sticks", breaks = "a late word about an earlier pairing ends the new one", env = { RUSTFLAGS = '--cfg mousse_control="late-end-sticks"' } },
+  { name = "end-names-no-pairing", breaks = "a word about an ended pairing ends whatever pairs the two when it is read, a newer pairing too", env = { RUSTFLAGS = '--cfg mousse_control="end-names-no-pairing"' } },
   { name = "device-route-stays", breaks = "an address the device no longer names stays", env = { RUSTFLAGS = '--cfg mousse_control="device-route-stays"' } },
   { name = "device-undoes-removal", breaks = "an address the owner removed comes back because the device names it", env = { RUSTFLAGS = '--cfg mousse_control="device-undoes-removal"' } },
   { name = "unpair-stops-at-checkpoint", breaks = "an unpair that cannot save a checkpoint leaves the connections and the grant", env = { RUSTFLAGS = '--cfg mousse_control="unpair-stops-at-checkpoint"' } },
@@ -103,7 +104,7 @@ control = [
 
 [[check]]
 id = "device-record.ended"
-title = "Two real helpers, both restarted part way, and what both list at the end: a device removed on one side is gone on both, at once or when the two next meet, and pairs again at once as one entry; a word about an earlier pairing does not end a new one; one direction off leaves the other; a block from before is lifted by a new pairing; a crash while the end is told, or a removal that finishes late, leaves nothing half; a call that is out does not take the place of a pairing; an address a device names is used until it names it no more"
+title = "Two real helpers, both restarted part way, and what both list at the end: a device removed on one side is gone on both, at once or when the two next meet, and pairs again at once as one entry; a word about an earlier pairing does not end a new one, made by address or by ticket, however the earlier one ended; one direction off leaves the other; a block from before is lifted by a new pairing; a crash while the end is told, or a removal that finishes late, leaves nothing half; a call that is out does not take the place of a pairing; an address a device names is used until it names it no more"
 plan = "docs/device-record.md"
 targets = ["windows-x64", "macos-arm64", "linux-x64"]
 min_tests = 17
@@ -124,6 +125,9 @@ control = [
   { name = "late-removal-takes-new-grant", breaks = "a removal that finishes late takes the new pairing along", env = { RUSTFLAGS = '--cfg mousse_control="late-removal-takes-new-grant"' } },
   { name = "end-closes-pairing", breaks = "a device that hears of the end while the two pair again closes the new pairing with the old one", env = { RUSTFLAGS = '--cfg mousse_control="end-closes-pairing"' } },
   { name = "dials-over-pairing", breaks = "a call to the device takes the place of the pairing under way", env = { RUSTFLAGS = '--cfg mousse_control="dials-over-pairing"' } },
+  { name = "end-names-no-pairing", breaks = "a word about an ended pairing ends whatever pairs the two when it is read, a newer pairing too", env = { RUSTFLAGS = '--cfg mousse_control="end-names-no-pairing"' } },
+  { name = "old-end-told-to-new-pairing", breaks = "a device that was let in again is told of the end of the pairing before, until the records follow the grant", env = { RUSTFLAGS = '--cfg mousse_control="old-end-told-to-new-pairing"' } },
+  { name = "provisional-outlives-removal", breaks = "a device removed right after it was let in stays let in", env = { RUSTFLAGS = '--cfg mousse_control="provisional-outlives-removal"' } },
   { name = "late-add-lifts-block", breaks = "a pairing back from before a block lifts it", env = { RUSTFLAGS = '--cfg mousse_control="late-add-lifts-block"' } },
 ]
 

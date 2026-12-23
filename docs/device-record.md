@@ -316,6 +316,9 @@ its own profile and sockets, restart both part way and read what both list.
 | `end-not-kept` | What is still to be told is forgotten. |
 | `one-way-off-ends-link` | A direction turned off reads as the end of the pairing. |
 | `late-end-sticks` | A late word about an earlier pairing ends the new one. |
+| `end-names-no-pairing` | A word about an ended pairing ends whatever pairs the two when it is read, a newer pairing too. |
+| `old-end-told-to-new-pairing` | A device that was let in again is told of the end of the pairing before, until the records follow the grant. |
+| `provisional-outlives-removal` | A device removed right after it was let in stays let in. |
 | `ended-caller-unlisted` | A removed device away from home never hears of it: the relay no longer lets it through. |
 | `old-block-refuses-pairing` | A block from before the invitation refuses the device it is for. |
 | `old-block-outlives-pairing` | A block from before stays after the device paired again. |

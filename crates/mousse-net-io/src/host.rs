@@ -2450,6 +2450,24 @@ where
             .collect()
     }
 
+    /// The provisional grant of `identity`: it is about to be paired. The
+    /// device records do not know of it before it commits
+    /// ([`Host::link_sources`]).
+    pub fn provisional_link(&self, identity: &IdentityPublicKey) -> Option<GrantSeen> {
+        let inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        inner.grants.provisional_grant(identity, now).map(seen)
+    }
+
+    /// Whether `identity` holds a grant from a pairing here, provisional or
+    /// not, also when the device records do not say so yet.
+    pub fn holds_pairing(&self, identity: &IdentityPublicKey) -> bool {
+        let inner = lock(&self.shared);
+        let now = self.shared.clock.now();
+        inner.grants.provisional_grant(identity, now).is_some()
+            || inner.grants.live_local(identity, now).is_some()
+    }
+
     /// The owner said no. The invitation ends.
     pub fn decline(&self, invitation: &InvitationId) {
         let mut inner = lock(&self.shared);
@@ -3577,12 +3595,7 @@ where
         for grant in inner.grants.grants().filter(|g| g.is_live(now)) {
             let identity = hex(grant.identity.as_bytes());
             match grant.source {
-                GrantSource::Local => out.grants.push(GrantSeen {
-                    identity,
-                    grant: grant.id.0,
-                    name: grant.name.clone(),
-                    invited: grant.enrolled_by.is_some(),
-                }),
+                GrantSource::Local => out.grants.push(seen(grant)),
                 GrantSource::Account { .. } => {
                     out.account.push((identity, grant.name.clone()));
                 }
@@ -3748,6 +3761,16 @@ struct Pending {
     /// The peer's `HELLO` is due by then (the join-proof wait), on the
     /// monotonic clock; a connection without one closes.
     hello_by: Millis,
+}
+
+/// A pairing's grant, as the device records read it.
+fn seen(grant: &Grant) -> GrantSeen {
+    GrantSeen {
+        identity: hex(grant.identity.as_bytes()),
+        grant: grant.id.0,
+        name: grant.name.clone(),
+        invitation: grant.enrolled_by.map(|i| hex(&i.0)),
+    }
 }
 
 /// Whether `code` refuses the device, not the way it came in on.

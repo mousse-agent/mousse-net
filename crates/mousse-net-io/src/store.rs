@@ -2083,6 +2083,7 @@ mod tests {
                 name: "hostB".into(),
                 role: "owner".into(),
                 number: 1,
+                invitation: None,
                 at: 100,
                 source: RouteSource::Ticket,
                 routes: Vec::new(),

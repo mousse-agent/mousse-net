@@ -731,6 +731,8 @@ fn finish_join(
         name: host_name,
         role,
         number: next_number(peers_dir(peers), &held, &identity).map_err(store)?,
+        // What stood already is not of this ticket.
+        invitation: (!already).then(|| hex(&ticket.invitation.0)),
         at: now,
         source: RouteSource::Ticket,
         routes,
@@ -1600,6 +1602,7 @@ mod tests {
                     name: "host".into(),
                     role: "owner".into(),
                     number: 1,
+                    invitation: None,
                     at: now_secs(),
                     source: RouteSource::Ticket,
                     routes: Vec::new(),
