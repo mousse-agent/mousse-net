@@ -4,9 +4,9 @@
 //! - **Ways.** A host's ways are what its candidates allow: the stored
 //!   routes (each under the automatic LAN rule or an approval, and never
 //!   one the owner removed), LAN from the browse, a relay when an approved
-//!   relay route exists, and direct QUIC for a Plus host (one with a Mousse
-//!   ID relay) or one the owner added `quic://` to. Each way's cost and
-//!   health live in a [`Selector`] per host.
+//!   relay route exists, and direct QUIC whenever an approved relay route
+//!   exists or the owner added `quic://` (unless the owner removed it).
+//!   Each way's cost and health live in a [`Selector`] per host.
 //! - **Dialling** ([`super::paths::reach`]): the host's own routes as one
 //!   search, which dials them in cost order, then the relay. A way that
 //!   failed is skipped until its backoff ends, unless nothing else is due.
@@ -123,15 +123,14 @@ pub fn ways(shared: &Shared, record: &PeerRecord, local: &Search) -> Vec<Way> {
             ways.push(way);
         }
     }
-    let relays = super::relay::candidates(shared, &pin);
-    if !relays.is_empty() {
+    let has_relay = !super::relay::candidates(shared, &pin).is_empty();
+    if has_relay {
         ways.push(Way::Relay);
     }
-    let plus = relays.iter().any(super::relay::Candidate::is_mousse_id);
-    // A removed QUIC route stays removed, on a Plus computer too.
+    // A removed QUIC route stays removed, whatever relay there is.
     let quic_removed =
         paths::Allowed::load(&shared.info.state_dir).removed(&record.identity, paths::QUIC_ROUTE);
-    if quic_way(plus, paths::quic_added(shared, record), quic_removed) {
+    if quic_way(has_relay, paths::quic_added(shared, record), quic_removed) {
         ways.push(Way::Quic);
     }
     ways.sort();
@@ -139,10 +138,11 @@ pub fn ways(shared: &Shared, record: &PeerRecord, local: &Search) -> Vec<Way> {
     ways
 }
 
-/// Whether direct QUIC is one of a host's ways: automatic on a Plus
-/// computer, or added by the owner, and never once the owner removed it.
-fn quic_way(plus: bool, added: bool, removed: bool) -> bool {
-    (plus || added) && !removed
+/// Whether direct QUIC is one of a host's ways: automatic where an approved
+/// relay can set the punch up, or added by the owner, and never once the
+/// owner removed it.
+fn quic_way(has_relay: bool, added: bool, removed: bool) -> bool {
+    (has_relay || added) && !removed
 }
 
 /// [`ways`] for `record`'s host now.
@@ -502,7 +502,7 @@ mod quic_way_tests {
     use mousse_net_core::route_select::Way;
 
     #[test]
-    fn a_removed_quic_route_stays_removed_on_a_plus_computer() {
+    fn a_removed_quic_route_stays_removed_on_any_relay() {
         assert!(quic_way(true, false, false));
         assert!(quic_way(false, true, false));
         assert!(!quic_way(true, false, true));

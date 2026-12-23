@@ -51,7 +51,22 @@ fn setup_as(tag: &str, quic: &'static str, role: Option<&str>) -> Fx {
 /// last time: every punch and observation datagram B sends is dropped
 /// silently, as a firewall in its way would.
 fn setup_cut(tag: &str, extra: &[(&'static str, &'static str)]) -> Fx {
-    setup_full(tag, "1", None, false, extra, true, false, false)
+    setup_full(tag, "1", None, false, extra, true, false, false, true)
+}
+
+/// [`setup_as`] with role `work`, and nobody added direct QUIC.
+fn setup_unadded(tag: &str) -> Fx {
+    setup_full(
+        tag,
+        "1",
+        Some("work"),
+        false,
+        &[],
+        false,
+        false,
+        false,
+        false,
+    )
 }
 
 /// [`setup_as`]; with `enroll_late`, A pairs, restarts, and only then
@@ -64,14 +79,25 @@ fn setup_with(
     enroll_late: bool,
     extra: &[(&'static str, &'static str)],
 ) -> Fx {
-    setup_full(tag, quic, role, enroll_late, extra, false, false, false)
+    setup_full(
+        tag,
+        quic,
+        role,
+        enroll_late,
+        extra,
+        false,
+        false,
+        false,
+        true,
+    )
 }
 
 /// [`setup_with`]; with `cut_from_start`, see [`setup_cut`]; with
 /// `a_ifaces`, A's last start reads its interface list from
 /// `<A's dir>/ifaces` (`MOUSSE_HELPER_INTERFACES_FILE`, debug builds),
 /// empty until the test writes it. With `hold_publish`, B pauses before
-/// publishing a successful punch.
+/// publishing a successful punch. With `add_quic`, B's owner adds direct
+/// QUIC by hand.
 #[allow(clippy::too_many_arguments)]
 fn setup_full(
     tag: &str,
@@ -82,6 +108,7 @@ fn setup_full(
     cut_from_start: bool,
     a_ifaces: bool,
     hold_publish: bool,
+    add_quic: bool,
 ) -> Fx {
     let restart_a = !enroll_late;
     // The no-path case disables LAN and relay observation. Keep the
@@ -187,10 +214,13 @@ fn setup_full(
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let route = format!("tcp://{}", dead.local_addr().unwrap());
     drop(dead);
-    // Direct QUIC is a way the owner adds (the hosts here are not Plus).
+    let mut routes = vec![route];
+    if add_quic {
+        routes.push("quic".into());
+    }
     b.call(
         "peer.addresses.set",
-        json!({"identity": a.identity, "routes": [route, "quic"]}),
+        json!({"identity": a.identity, "routes": routes}),
     );
     let b_log = b.dir.join("helper.log");
     b.kill();
@@ -354,7 +384,7 @@ fn a_relayed_session_moves_to_quic_with_streams_intact() {
 
 #[test]
 fn changing_route_preference_discards_a_punch_awaiting_publication() {
-    let mut fx = setup_full("qp", "1", None, false, &[], false, false, true);
+    let mut fx = setup_full("qp", "1", None, false, &[], false, false, true, true);
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");
     let hold = fx.b.dir.join("quic-publish");
@@ -538,6 +568,29 @@ fn a_view_device_goes_direct() {
     goes_direct_and_loses_it_with_its_way("q5v", "view");
 }
 
+/// Nobody added direct QUIC, and the relay is the owner's own: B tries it
+/// by itself. Once B's owner removes it, B stays on the relay.
+#[test]
+fn a_device_goes_direct_without_anyone_adding_it() {
+    let mut fx = setup_unadded("q5d");
+    let (_, quic) = move_to_quic(&mut fx);
+    fx.b.call("path.reopened", json!({"conn": quic}));
+    let removed = fx.b.call(
+        "peer.route.remove",
+        json!({"identity": fx.a.identity, "destination": "quic://direct"}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    let back = fx.b.event("path.reopen", |m| m["from"] == quic);
+    let up = fx.b.event("conn.up", |m| m["conn"] == back["conn"]);
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+    fx.b.call("path.reopened", json!({"conn": back["conn"]}));
+    fx.b.event("conn.down", |m| m["conn"] == quic);
+    std::thread::sleep(Duration::from_secs(3));
+    let direct = fx.b.events("conn.up");
+    let direct = direct.iter().filter(|m| m["route"]["kind"] == "quic");
+    assert_eq!(direct.count(), 1);
+}
+
 /// B, granted `role`, moves from the relay to QUIC. Once `quic` is taken
 /// out of its ways the QUIC path closes, and B stays on the relay.
 fn goes_direct_and_loses_it_with_its_way(tag: &str, role: &str) {
@@ -572,10 +625,11 @@ fn goes_direct_and_loses_it_with_its_way(tag: &str, role: &str) {
     );
 }
 
-/// A grant without the `quic` way never goes direct, whatever its role.
+/// A grant without the `quic` way never goes direct, whatever its role: B
+/// tries by itself, and A refuses.
 #[test]
 fn a_work_device_without_the_quic_way_stays_relayed() {
-    let mut fx = setup_as("q5n", "1", Some("work"));
+    let mut fx = setup_unadded("q5n");
     let b_id = fx.b.identity.clone();
     // Before B's first punch could end: the grant decides when it arms.
     fx.b.kill();
@@ -920,6 +974,7 @@ fn a_flapping_link_local_only_interface_is_no_network_change() {
         false,
         true,
         false,
+        true,
     );
     let relayed = nth_up(&fx.b, 0);
     assert_eq!(relayed["route"]["kind"], "relay", "{relayed}");

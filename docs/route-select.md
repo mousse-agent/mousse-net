@@ -30,6 +30,8 @@ replaces every separate flap memory.
 - A Plus computer (reached through the Mousse ID account) gets LAN, direct
   QUIC and its managed relay.
 - Every other link (QR, tunnel, Tailscale) gets LAN.
+- On the helper, a computer with an approved relay route gets direct QUIC
+  too, whoever runs the relay.
 - Anything else exists only once the person adds it. On the helper that is
   `peer.addresses.set` (an approval), `peer.relay.allow`, or `"quic"` in
   `peer.addresses.set`; on the phone, Enable on a listed route.
@@ -38,7 +40,7 @@ replaces every separate flap memory.
   route back. Setting it again is the only way back.
 
 Direct QUIC is punched through a live relayed session, which is how both
-ends learn their public addresses. An added QUIC route therefore needs a
+ends learn their public addresses. A QUIC route added by hand therefore needs a
 relay route too; without one it fails with "Direct QUIC needs a relay
 route to find public addresses; add a relay route too".
 
