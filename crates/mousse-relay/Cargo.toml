@@ -9,6 +9,19 @@ description = "Self-hosted Mousse relay: admits calls only by the target's own a
 [lints]
 workspace = true
 
+[features]
+# Builds the load generators in `examples/`. Off by default, so `cargo test`
+# does not build them.
+bench = []
+
+[[example]]
+name = "relay_bench"
+required-features = ["bench"]
+
+[[example]]
+name = "relay_load"
+required-features = ["bench"]
+
 [dependencies]
 mousse-net-core = { path = "../mousse-net-core" }
 mousse-relay-plus = { path = "../mousse-relay-plus" }
