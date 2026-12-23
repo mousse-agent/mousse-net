@@ -109,7 +109,7 @@ fn a_control_is_built_in_or_the_build_stops() {
     }
     // Which no build script sees, so `--version` would say `control none`.
     for profile in ["release", "shipped", "dev"] {
-        let args = ["rustc", "--profile", profile, "--", "--cfg"];
+        let args = ["rustc", "-p", "x", "--profile", profile, "--", "--cfg"];
         let args = [&args[..], &["mousse_control=\"one\""]].concat();
         refused(&args, &[], "plants a bug");
     }
