@@ -468,6 +468,9 @@ pub struct Account {
     /// The confirmed client apps' pair material, from the last verified
     /// list in this run (in memory only).
     pairs: Mutex<Vec<ClientPair>>,
+    /// Computers a list named that the one before it did not, for the
+    /// keeper ([`Account::take_newly_listed`]).
+    newly_listed: Mutex<Vec<IdentityPublicKey>>,
     /// Wakes the provisioning worker: the confirmed clients changed.
     provision: tokio::sync::Notify,
     /// The link (endpoint id) whose client list a fresh verified list
@@ -571,6 +574,7 @@ impl Account {
             unsaved_revocation: AtomicBool::new(false),
             damaged: Mutex::new(damaged),
             pairs: Mutex::new(Vec::new()),
+            newly_listed: Mutex::new(Vec::new()),
             provision: tokio::sync::Notify::new(),
             confirmed: Mutex::new(None),
             link_gen: std::sync::atomic::AtomicU64::new(0),
@@ -1116,6 +1120,12 @@ impl Account {
             status.members.iter().any(|m| m["identity"] == key)
         };
         listed.then(|| self.outgoing(identity)).flatten()
+    }
+
+    /// The computers a list named since the last call that the one before
+    /// it, if any was in force, did not.
+    pub fn take_newly_listed(&self) -> Vec<IdentityPublicKey> {
+        std::mem::take(&mut *self.newly_listed.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// The pair material of `clients`, as the verified list named them.
@@ -2450,6 +2460,21 @@ fn apply(
         s.state = State::Active;
         s.order = Some(list.order);
         s.not_after = Some(list.not_after.0);
+        let new = list
+            .members
+            .iter()
+            .map(|m| m.member.statement())
+            .filter(|m| m.kind == AccountKind::Computer && m.identity != me.identity)
+            .filter(|m| {
+                let key = hex(m.identity.as_bytes());
+                !s.members.iter().any(|old| old["identity"] == key)
+            })
+            .map(|m| m.identity);
+        account
+            .newly_listed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(new);
         s.members = members;
     }
     for identity in joined {

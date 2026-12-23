@@ -565,6 +565,14 @@ impl App {
         let events_to = shared.clone();
         tokio::spawn(async move {
             while let Some(event) = engine_events.recv().await {
+                // The account now names a computer that may have refused
+                // this one before: it may let it in under the account.
+                if event["ev"] == "account" {
+                    let new = events_to.engine.account().map(|a| a.take_newly_listed());
+                    for pin in new.unwrap_or_default() {
+                        events_to.keep.kick(paths::Kick::Reset(Some(pin)));
+                    }
+                }
                 // An account phone started or stopped waiting for Allow:
                 // its relay entry follows at once (§7.2).
                 let pending_changed = event["kind"] == "account"
