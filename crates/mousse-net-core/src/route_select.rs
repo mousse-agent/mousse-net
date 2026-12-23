@@ -435,6 +435,14 @@ impl Selector {
         takes
     }
 
+    /// The live path is on `way`, whatever was taken to be live before: a
+    /// path may close while the loop is still about to record it, and that
+    /// record must not hold for the next, costlier path.
+    pub fn live_on(&mut self, way: Way) {
+        self.current = None;
+        self.proven(way);
+    }
+
     /// A try on `way` failed, or the live path on it died: back off.
     pub fn failed(&mut self, way: Way, now: u64) {
         let backoff = self.backoff;
@@ -604,6 +612,19 @@ mod tests {
         s.failed(Way::Lan, 100);
         assert_eq!(s.current(), None);
         assert_eq!(s.step(100), Step::Dial(vec![Way::Relay]));
+    }
+
+    #[test]
+    fn a_path_that_closed_before_it_was_recorded_is_tried_again() {
+        let mut s = sel(Link::Plus, &[]);
+        s.live_on(Way::Relay);
+        // The direct path closed, and is recorded as live only after that.
+        s.closed(Way::Quic);
+        s.live_on(Way::Quic);
+        // The relay carries the computer again.
+        s.live_on(Way::Relay);
+        assert_eq!(s.current(), Some(Way::Relay));
+        assert_eq!(s.step(0), Step::Upgrade(vec![Way::Lan, Way::Quic]));
     }
 
     #[test]

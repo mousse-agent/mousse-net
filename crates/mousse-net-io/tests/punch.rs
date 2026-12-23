@@ -345,29 +345,30 @@ async fn the_inner_accept_checks_the_attempts_peer() {
     s.host.stop().await;
 }
 
-/// Until the per-peer setting exists only an owner grant punches: a
-/// `client` grant's offer is refused and no attempt is armed. Fails under
-/// `punch-on-join-only` (which lets any connection arm).
+/// The grant's role plays no part: a `work` and a `view` device whose ways
+/// include `quic` get a direct path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_non_owner_grant_gets_no_punch() {
-    let s = setup().await;
-    let grant = s.host.host.grants()[0].clone();
-    let role = mousse_net_core::grants::Role::new(mousse_net_core::grants::Role::CLIENT).unwrap();
-    s.host
-        .host
-        .set_role(grant.id, grant.revision, role)
+async fn a_work_and_a_view_grant_punch() {
+    for role in ["work", "view"] {
+        let s = setup().await;
+        let grant = s.host.host.grants()[0].clone();
+        let role = mousse_net_core::grants::Role::new(role).unwrap();
+        s.host
+            .host
+            .set_role(grant.id, grant.revision, role)
+            .await
+            .unwrap();
+        let relayed = s.redial().await;
+        let (conn, _) = within(
+            "punch",
+            s.caller_punch.punch(&s.caller, &relayed, s.host.identity()),
+        )
         .await
         .unwrap();
-    let relayed = s.redial().await;
-    let err = within(
-        "punch",
-        s.caller_punch.punch(&s.caller, &relayed, s.host.identity()),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, PunchError::HostDisabled), "{err}");
-    assert_eq!(s.host_punch.armed(), 0);
-    s.host.stop().await;
+        s.caller.reopened(&conn).unwrap();
+        open_echo(&conn).await;
+        s.host.stop().await;
+    }
 }
 
 /// A grant whose ways leave out `quic` gets no punch: the offer is

@@ -2095,10 +2095,10 @@ The inner TLS session, step 1 and everything after it are unchanged and
 run inside QUIC stream 0, so the inner session is still the only authority
 for who the peer is.
 
-The host arms a punch only for a caller whose grant has the `owner` role
-and `quic` among its `ways` (section 7); for any other it refuses the
-`mousse-punch` stream and the connection it came on stays up. Taking
-`quic` out of a grant's ways (or the role) disarms what was armed, and a
+The host arms a punch only for a caller whose grant has `quic` among its
+`ways` (section 7); for any other it refuses the `mousse-punch` stream and
+the connection it came on stays up. The grant's role plays no part. Taking
+`quic` out of a grant's ways disarms what was armed, and a
 QUIC path whose inner session reaches step 2 with a grant without `quic`
 is refused there with `ROUTE_NOT_ALLOWED` (section 8).
 

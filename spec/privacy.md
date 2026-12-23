@@ -180,22 +180,21 @@ A session that starts through a relay may move to a direct QUIC path
   the other its candidates: its LAN addresses and, once relay observation
   is on, the public address the relay saw. A relayed session hid these. A
   successful punch also shows each side the other's UDP source.
-- **Who may learn them: the owner's own devices.** Direct QUIC is on by
-  default and used whenever it works; it is not a setting. Owner devices
-  learn each other's public and LAN addresses when they go direct. That
-  is acceptable because both ends are the same person's devices, and the
-  relay that observes the public address is run by the user or by
-  Mousse, which already sees that address on every relayed connection.
-  Only grants with role `owner` punch, on both sides: a caller offers
-  only to hosts where its grant is `owner`, and a host refuses
-  `mousse-punch` (`REFUSED_STREAM`) on any other grant, so no candidate
-  reaches a non-owner peer (a Teams member, a viewer) and its session
-  stays relayed. There is no per-peer "connect directly" setting. The
+- **Who may learn them: paired devices with `quic` allowed.** Direct QUIC
+  is on by default and used whenever it works. It follows the `quic` way
+  of the host's grant; the grant's role plays no part. Both ends learn
+  each other's public and LAN addresses when they go direct; the relay
+  that observes the public address is run by the user or by Mousse, which
+  already sees that address on every relayed connection. A host whose
+  grant leaves out `quic` refuses `mousse-punch` (`REFUSED_STREAM`) and
+  answers with no candidates of its own, and the session stays relayed.
+  The caller's candidates are in its offer, which it sends before it hears
+  that refusal: a computer it is paired with may receive them then. The
   helper's `MOUSSE_NET_QUIC=0` is an emergency kill switch, not a user
   setting: with it no UDP socket is opened and `mousse-punch` streams are
   refused for every peer.
 - **LAN addresses without a LAN listener.** A device offers its LAN
-  addresses to owner peers even when its TCP listener is on loopback only
+  addresses to those peers even when its TCP listener is on loopback only
   or the `routes.json` `lan` route is off: those settings decide what TCP
   listens on and what mDNS advertises, not punching. Only interfaces that
   are up with a private, non-link-local address are offered. The setting

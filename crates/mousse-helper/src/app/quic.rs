@@ -413,13 +413,6 @@ pub fn takes_punch(shared: &Shared, conn: &Connection) -> bool {
     shared.quic.puncher().is_some() && conn.minor().unwrap_or(0) >= PUNCH_MIN_MINOR
 }
 
-/// Whether this device punches to a host where its grant has `role` (as
-/// stored). Only the owner's own devices do (there is no per-peer
-/// setting): addresses go to no one else.
-pub(super) fn punches_for(role: &str) -> bool {
-    super::pairing::role_text(role) == "owner"
-}
-
 /// How one attempt ended.
 #[derive(Debug)]
 pub(super) enum Tried {
@@ -512,9 +505,6 @@ pub(super) async fn attempt(
         );
         return Tried::Failed;
     };
-    if !punches_for(&record.role) {
-        return Tried::Failed;
-    }
     // One path change at a time: the keeper's dials, renewals and the
     // climb's own searches. Taken before a setup leg opens, which is no
     // path of its own.
@@ -925,16 +915,6 @@ mod tests {
             candidates,
             vec![Candidate::new("[2606:4700::1]:40001".parse().unwrap())]
         );
-    }
-
-    /// No attempt before the relayed session is live. Fails under
-    /// `punch-races-dial`.
-    #[test]
-    fn only_owner_grants_punch() {
-        assert!(punches_for("owner"));
-        assert!(punches_for("Role(\"owner\")"));
-        assert!(!punches_for("member"));
-        assert!(!punches_for("viewer"));
     }
 
     /// Under the test hook the QUIC socket binds loopback only; otherwise
