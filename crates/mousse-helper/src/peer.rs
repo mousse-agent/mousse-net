@@ -930,7 +930,19 @@ fn replay_held(
     }
     held.update(|list| merge_peer(list, peer))?;
     if full {
-        ApprovalStore::in_dir(dir).add(held, &record.approvals)?;
+        let approvals = ApprovalStore::in_dir(dir);
+        if let Some(destination) = record.paired_over() {
+            approvals.paired_over(
+                held,
+                &Approval {
+                    identity: record.host_identity.clone(),
+                    destination,
+                    source: APPROVAL_SOURCE_TICKET.into(),
+                    at: record.at,
+                },
+            )?;
+        }
+        approvals.add(held, &record.approvals)?;
         crash_point("link-row-saved");
         relay(held, &record)?;
     }

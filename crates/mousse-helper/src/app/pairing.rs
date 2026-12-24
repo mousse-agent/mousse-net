@@ -989,18 +989,18 @@ async fn join(
                 short_id(&ticket.host_identity),
                 if already { "already paired" } else { "paired" }
             ));
+            let over = match &reached {
+                JoinedVia::Local(reached) => reached.route.uri(),
+                JoinedVia::Relay(route) => route.endpoint.destination(),
+            };
             // A link join stored its approvals with its completion record.
-            if ticket.kind == InvitationKind::InPerson && !already {
-                let over = match &reached {
-                    JoinedVia::Local(reached) => reached.route.uri(),
-                    JoinedVia::Relay(route) => route.endpoint.destination(),
-                };
+            let linked = ticket.kind == InvitationKind::SendLink && !already;
+            if !linked {
                 let added =
                     mousse_net_core::route_select::added_at_pairing(&approved_routes, &over);
-                store_ticket_approvals(&shared, &ticket, &added);
+                store_ticket_approvals(&shared, &ticket, &over, if already { &[] } else { &added });
             }
             shared.forget_routes(&ticket.host_identity);
-            let linked = ticket.kind == InvitationKind::SendLink && !already;
             if linked {
                 crate::peer::crash_point("link-joined");
             }
@@ -1188,29 +1188,30 @@ pub async fn prune_completions(shared: Arc<Shared>) {
     }
 }
 
-/// An in-person join paired: the ticket's hints the owner approved become
-/// `ticket` approvals for its host (§1.3). Private literals need none.
-fn store_ticket_approvals(shared: &Shared, ticket: &Ticket, approved: &[String]) {
+/// A join with no completion record went over `over`, which is removed no
+/// more, and the ticket's hints the owner approved become `ticket`
+/// approvals for its host (§1.3). Private literals need none.
+fn store_ticket_approvals(shared: &Shared, ticket: &Ticket, over: &str, approved: &[String]) {
     let policy = shared.caller.addr_policy().clone();
     let key = hex(ticket.host_identity.as_bytes());
     let at = crate::peer::now_secs();
+    let approval = |destination: String| Approval {
+        identity: key.clone(),
+        destination,
+        source: APPROVAL_SOURCE_TICKET.into(),
+        at,
+    };
     let entries: Vec<Approval> = super::paths::ticket_candidates(&policy, &ticket.routes, approved)
         .into_iter()
         .filter(|r| !policy.automatic(r) && approved.contains(&r.uri()))
-        .map(|r| Approval {
-            identity: key.clone(),
-            destination: r.uri(),
-            source: APPROVAL_SOURCE_TICKET.into(),
-            at,
-        })
+        .map(|r| approval(r.uri()))
         .collect();
-    if entries.is_empty() {
-        return;
-    }
     let peers = peers(shared);
-    let stored = peers
-        .lock()
-        .and_then(|held| ApprovalStore::in_dir(&shared.info.state_dir).add(&held, &entries));
+    let stored = peers.lock().and_then(|held| {
+        let approvals = ApprovalStore::in_dir(&shared.info.state_dir);
+        approvals.paired_over(&held, &approval(over.to_owned()))?;
+        approvals.add(&held, &entries)
+    });
     if let Err(e) = stored {
         applog::line(format!("saving approvals failed: {e}"));
     }
@@ -1447,7 +1448,9 @@ fn forget_peer(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
         }
         shared.select.forget(&identity);
         super::path_choice::forget(shared, &identity);
-        crate::peer::drop_completions(&shared.info.state_dir, &held, &key)
+        let dir = &shared.info.state_dir;
+        ApprovalStore::in_dir(dir).forget_identity(&held, &key)?;
+        crate::peer::drop_completions(dir, &held, &key)
     });
     let direct = match updated {
         Ok(dropped) => {
