@@ -85,7 +85,7 @@ pub async fn run(
          plus: &Arc<Plus>,
          current_gen: &mut Option<u64>,
          current_rx: &mut Option<mpsc::UnboundedReceiver<GroupsStreamEvent>>| {
-            let next = plus.current_link().map(|l| l.gen);
+            let next = plus.link_generation();
             if next == *current_gen {
                 return;
             }
@@ -118,7 +118,7 @@ pub async fn run(
                     match maybe_ev {
                         Some(ev) => {
                             // Double-check the stream's link is still current before forwarding.
-                            if plus.current_link().map(|l| l.gen) == current_gen {
+                            if plus.link_generation() == current_gen {
                                 let _ = events.send(event_json(ev));
                             }
                         }

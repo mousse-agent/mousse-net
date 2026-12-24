@@ -474,7 +474,7 @@ pub struct Plus {
     settings: Settings,
     log: Log,
     link: watch::Sender<Link>,
-    link_watch: watch::Sender<Option<CurrentLink>>,
+    link_watch: watch::Sender<Option<u64>>,
     cleanup: Mutex<Option<tokio::task::AbortHandle>>,
     file: Mutex<()>,
     events: mpsc::UnboundedSender<Json>,
@@ -630,7 +630,7 @@ impl Plus {
         });
         plus.link
             .send_modify(|link| link.state = LinkState::from_file(&plus.load()));
-        let _ = plus.link_watch.send(plus.current_link());
+        let _ = plus.link_watch.send(plus.link_generation());
         // `plus.state` tells changes from here on.
         *plus.told.lock().unwrap_or_else(|e| e.into_inner()) = Some(plus.state());
         Ok(Some(plus))
@@ -910,12 +910,12 @@ impl Plus {
             link.gen = link.gen.checked_add(1).expect("link generation exhausted");
             link.state = state;
         });
-        let _ = self.link_watch.send(self.current_link());
+        let _ = self.link_watch.send(self.link_generation());
         self.tell_state();
     }
 
     /// Watch link transitions (approval, unlink, revoke, close).
-    pub fn link_watch(&self) -> watch::Receiver<Option<CurrentLink>> {
+    pub fn link_watch(&self) -> watch::Receiver<Option<u64>> {
         self.link_watch.subscribe()
     }
 
