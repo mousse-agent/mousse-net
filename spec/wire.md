@@ -848,9 +848,8 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
   each counted apart from the 32 and the 128 and from each other, so none
   waits behind the rest or takes their places. Its limit on streams
   opened by its peer covers all 56 places. The default receive budget is
-  56 initial windows, or 14 MiB). It
-  answers an `OPEN` past its own
-  limit the same way: `RESET REFUSED_STREAM`, connection up. A sender that
+  56 initial windows and 6 MiB for windows that grow, or 20 MiB). It
+  answers an `OPEN` past its own limit the same way: `RESET REFUSED_STREAM`, connection up. A sender that
   gets `REFUSED_STREAM` may open the stream again once one of its streams
   on that connection has ended.
 
@@ -873,11 +872,10 @@ An unknown error code in `RESET` or `GOAWAY` is not a frame error; treat it as
 - The socket driver divides that budget among App, Bot, Control and Engine.
   Each room gets 256 KiB per configured connection place. An initial
   reservation or growth in one room cannot spend another room's budget.
-  Only App streams get extra credit: a window that grows takes places from
-  streams of its room that are not open yet, so growth never takes a
-  configured Bot, Control or Engine place. Unread data of an ended stream
-  still counts until it is read or dropped, and can refuse an `OPEN` until
-  then.
+  Only App streams get extra credit, from 6 MiB of App's budget beside its
+  places, so growth never takes the place of a stream that is not open yet.
+  Unread data of an ended stream still counts until it is read or dropped,
+  and can refuse an `OPEN` until then.
 - By default, `mousse-net-core` returns credit in batches of at least 65 536
   bytes consumed by the application. After the application has consumed
   131 072 bytes on an App stream, each return may grant up to four extra bytes

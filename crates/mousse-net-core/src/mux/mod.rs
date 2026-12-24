@@ -39,6 +39,9 @@ const GROW_AFTER_BYTES: u64 = INITIAL_CREDIT as u64 / 2;
 // Increase the window in proportion to the credit the app returns.
 const GROWTH_PER_RETURN: u64 = 4;
 const GROWTH_IDLE_MS: u64 = 1_000;
+/// Receive budget kept for App windows that grow, beside one initial window
+/// per place: eight streams at [`MAX_CREDIT`] (6 MiB).
+pub const GROWTH_BUDGET: u64 = 8 * (MAX_CREDIT - INITIAL_CREDIT as u64);
 
 /// Engine-owned labels (wire.md 9.5).
 pub const ENGINE_LABEL_PREFIX: &str = "mousse-";
@@ -345,6 +348,8 @@ pub struct Mux {
     credit_return: u64,
     receive_budget: [u64; 4],
     receive_reserved: [u64; 4],
+    /// The most each budget gives to windows past their initial size.
+    growth_budget: [u64; 4],
     partitioned: bool,
     /// Unread data can outlive the mux stream on its application reader.
     retired_unread: BTreeMap<u32, (usize, u64)>,
@@ -427,21 +432,28 @@ impl Mux {
             credit_return: limits.credit_return_bytes(),
             receive_budget: [receive_budget, 0, 0, 0],
             receive_reserved: [0; 4],
+            growth_budget: [receive_budget, 0, 0, 0],
             partitioned: false,
             retired_unread: BTreeMap::new(),
             transport_watched: false,
         }
     }
 
-    /// Give App, Bot, Control and Engine separate payload budgets, in that order.
+    /// Give App, Bot, Control and Engine separate payload budgets: one initial
+    /// window for each of their `places`, in that order, and
+    /// [`GROWTH_BUDGET`] more for App.
     pub fn with_room_receive_budgets(
         role: MuxRole,
         now: Millis,
         limits: &Limits,
-        budgets: [u64; 4],
+        places: [u64; 4],
     ) -> Self {
         let mut mux = Self::with_receive_budget(role, now, limits, 0);
-        mux.receive_budget = budgets;
+        mux.growth_budget = [GROWTH_BUDGET, 0, 0, 0];
+        for (room, places) in places.into_iter().enumerate() {
+            mux.receive_budget[room] =
+                places.saturating_mul(u64::from(INITIAL_CREDIT)) + mux.growth_budget[room];
+        }
         mux.partitioned = true;
         mux
     }
@@ -553,6 +565,12 @@ impl Mux {
 
     /// Return consumed credit at the current time so stale reads cannot grow a window.
     pub fn release_at(&mut self, stream: StreamId, n: u64, now: Millis) {
+        // A window grows only from the growth budget, never from the initial
+        // window of a stream not open yet: a view that stays open for hours
+        // keeps what it grew, and calls must still find a place.
+        let growth = self.streams.get(&stream.0).map_or(0, |s| {
+            self.growth_budget[s.budget].saturating_sub(self.grown(s.budget))
+        });
         let Some(s) = self.streams.get_mut(&stream.0) else {
             self.release_retired(stream, n);
             return;
@@ -571,14 +589,11 @@ impl Mux {
             let active = s
                 .last_recv_data
                 .is_some_and(|at| now.since(at) < GROWTH_IDLE_MS);
-            // A room's budget is one initial window per place, so a window
-            // that grows takes places from streams not open yet. Bot, Control
-            // and Engine streams must not lose theirs to it: only App's grow.
-            let may_grow = !self.partitioned || s.budget == Room::App as usize;
-            let granted = if may_grow && active && s.recv_consumed >= GROW_AFTER_BYTES {
+            let granted = if active && s.recv_consumed >= GROW_AFTER_BYTES {
                 let free = self.receive_budget[s.budget] - self.receive_reserved[s.budget];
                 (MAX_CREDIT - s.recv_reserved)
                     .min(free)
+                    .min(growth)
                     .min(returned * GROWTH_PER_RETURN)
             } else {
                 0
@@ -622,6 +637,15 @@ impl Mux {
 
     fn free_receive_budget(&self, index: usize) -> u64 {
         self.receive_budget[index] - self.receive_reserved[index]
+    }
+
+    /// Bytes of a budget reserved past the initial window of each stream.
+    fn grown(&self, index: usize) -> u64 {
+        let open = self.streams.values().map(|s| (s.budget, s.recv_reserved));
+        open.chain(self.retired_unread.values().copied())
+            .filter(|(budget, _)| *budget == index)
+            .map(|(_, bytes)| bytes.saturating_sub(u64::from(INITIAL_CREDIT)))
+            .sum()
     }
 
     fn insert_stream(
@@ -1279,38 +1303,44 @@ mod tests {
         );
     }
 
-    /// Rooms with a budget of one initial window per place: a busy bot
-    /// stream never takes the places of the others, so all of them open.
-    /// (One that grew to 1 MiB took three more places: 13 of 16 opened.)
-    /// Only App streams grow.
+    /// Every place of a room opens however much its streams received: App's
+    /// grow from a budget of their own, the others not at all.
+    /// (Eight live views at 1 MiB took all 32 places of App: every call was
+    /// refused until one of them closed.)
     #[test]
-    fn a_busy_stream_leaves_every_place_of_its_room_open_except_in_app() {
+    fn busy_streams_leave_every_place_of_their_room_open() {
         let initial = u64::from(INITIAL_CREDIT);
         let batch = Limits::DEFAULT.credit_return_bytes();
-        for (label, room, places) in [
-            ("mousse.botsub", Room::Bot, 16),
-            ("mousse.botview", Room::Bot, 16),
-            ("mousse.hello", Room::Control, 4),
-            ("mousse-grants", Room::Engine, 4),
+        for (label, room, places, busy, growth) in [
+            ("mousse.sub", Room::App, 32, 1, MAX_CREDIT - initial),
+            ("mousse.sub", Room::App, 32, 12, GROWTH_BUDGET),
+            ("mousse.botsub", Room::Bot, 16, 1, 0),
+            ("mousse.botview", Room::Bot, 16, 1, 0),
+            ("mousse.hello", Room::Control, 4, 1, 0),
+            ("mousse-grants", Room::Engine, 4, 1, 0),
         ] {
             let mut c = Mux::new(MuxRole::Caller, Millis(0));
             let mut h = Mux::with_room_receive_budgets(
                 MuxRole::Host,
                 Millis(0),
                 &Limits::DEFAULT,
-                [32, 16, 4, 4].map(|n| n * initial),
+                [32, 16, 4, 4],
             );
-            let busy = c.open_stream(PriorityClass::Interactive, label).unwrap();
-            for turn in 0..32 {
-                let now = Millis(turn);
-                c.send(busy, &vec![0; batch as usize]).unwrap();
-                pump(&mut c, &mut h, now);
-                h.release_at(busy, batch, now);
-                pump(&mut h, &mut c, now);
+            let mut credit = 0;
+            for _ in 0..busy {
+                let view = c.open_stream(PriorityClass::Interactive, label).unwrap();
+                for turn in 0..32 {
+                    let now = Millis(turn);
+                    c.send(view, &vec![0; batch as usize]).unwrap();
+                    pump(&mut c, &mut h, now);
+                    h.release_at(view, batch, now);
+                    pump(&mut h, &mut c, now);
+                }
+                credit += c.send_credit(view).unwrap();
             }
-            // Everything read came back as credit.
-            assert_eq!(c.send_credit(busy), Some(initial), "{label}");
-            for place in 1..places {
+            // Everything read came back as credit, and the growth beside it.
+            assert_eq!(credit, busy * initial + growth, "{label}");
+            for place in busy..places {
                 c.open_stream(PriorityClass::Interactive, label).unwrap();
                 assert!(
                     matches!(
@@ -1323,8 +1353,15 @@ mod tests {
             }
             assert_eq!(
                 h.receive_occupancy(room),
-                (places * initial, places * initial)
+                (
+                    places * initial + growth,
+                    places * initial + if room == Room::App { GROWTH_BUDGET } else { 0 }
+                )
             );
+            if room == Room::App {
+                // Its own places are counted by the socket driver.
+                continue;
+            }
             // The room's cap still holds.
             c.open_stream(PriorityClass::Interactive, label).unwrap();
             assert_eq!(
