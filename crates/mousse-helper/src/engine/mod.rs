@@ -53,6 +53,8 @@ pub struct Engine {
     pairs: OnceLock<Arc<dyn mailbox::PairSource>>,
     /// Account trust, when Plus is set up (unless `MOUSSE_NET_ACCOUNT_ACCESS=0`).
     account: OnceLock<Arc<crate::plus::account::Account>>,
+    /// Controls the active account Groups event stream (`plus.groups.nudge`).
+    groups: Arc<crate::plus::groups::GroupsController>,
 }
 
 /// Ends a host's delivery turn when dropped.
@@ -97,6 +99,7 @@ impl Engine {
             plus_started: OnceLock::new(),
             pairs: OnceLock::new(),
             account: OnceLock::new(),
+            groups: Arc::new(crate::plus::groups::GroupsController::default()),
         });
         (engine, rx)
     }
@@ -151,6 +154,11 @@ impl Engine {
                 .clone();
             tokio::spawn(mailbox::run(self.clone(), plus.clone(), pairs));
             tokio::spawn(crate::plus::keep_profile(plus.clone()));
+            tokio::spawn(crate::plus::groups::run(
+                plus.clone(),
+                self.groups.clone(),
+                self.events(),
+            ));
             if let Some(account) = self.account.get() {
                 tokio::spawn(crate::plus::account::run(
                     self.clone(),
@@ -183,6 +191,12 @@ impl Engine {
     /// The Plus client, if Plus is set up.
     pub fn plus(&self) -> Option<&Arc<Plus>> {
         self.plus.get()
+    }
+
+    /// Ask the account Groups event stream to connect now if not connected.
+    /// Returns `false` when no stream is active (not linked).
+    pub fn groups_nudge(&self) -> bool {
+        self.groups.nudge()
     }
 
     /// Send an event to the app.

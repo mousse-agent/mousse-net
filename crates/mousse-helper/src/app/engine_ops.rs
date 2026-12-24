@@ -23,6 +23,10 @@
 //! - `plus.link.code {code}`: a handoff code the person pasted for that
 //!   link through the browser (`bad_code`: not a code; `no_link`: no such
 //!   link waits; `code_rejected`: Plus already refused it).
+//! - `plus.groups.nudge`: ask the account Groups event stream to connect now
+//!   if not connected (app came to the front, or network returned; also clears
+//!   `unsupported`). Notifications arrive as `{"ev": "plus.groups", "state":
+//!   "connecting"|"connected"|"disconnected"|"unsupported"|"stopped", "seq"?: n}`.
 //! - `plus.spaces {route, body}` → `{status, body}`: `body` (standard
 //!   base64 of a CBOR request, at most 16384 bytes decoded) posted to
 //!   Plus's `/v1/spaces/<route>` (`route`: `group`, `status`, `list`,
@@ -41,7 +45,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 21] = [
+pub const OPS: [&str; 22] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -56,6 +60,7 @@ pub const OPS: [&str; 21] = [
     "plus.profile.avatar",
     "plus.profile.defaults",
     "plus.profile.check",
+    "plus.groups.nudge",
     "plus.spaces",
     "account.status",
     "account.devices",
@@ -427,6 +432,14 @@ fn plus_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, Val
                 }),
                 Err(e) => failure(&id, &e),
             },
+            "plus.groups.nudge" => {
+                if !plus.is_linked() {
+                    failure(&id, &crate::plus::Failure::NotLinked)
+                } else {
+                    shared.engine.groups_nudge();
+                    serde_json::json!({"re": id})
+                }
+            }
             "plus.spaces" => match spaces {
                 Some((route, body)) => match crate::plus::spaces::post(&plus, route, &body).await {
                     Ok((status, answer)) => serde_json::json!({
