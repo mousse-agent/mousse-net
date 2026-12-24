@@ -368,6 +368,8 @@ struct State {
     poll_states: Vec<u64>,
     /// The handoff code (key 4) of every link poll read, in order.
     poll_codes: Vec<Option<String>>,
+    /// The device mark (key 7) of every link start taken, in order.
+    start_marks: Vec<Option<[u8; 32]>>,
     /// Leave key 1 out of the answer to the next link poll with a code.
     omit_next_poll_state: bool,
     /// Refuse the next link poll with a code with this error.
@@ -548,6 +550,7 @@ impl State {
             failed_at: HashMap::new(),
             poll_states: Vec::new(),
             poll_codes: Vec::new(),
+            start_marks: Vec::new(),
             omit_next_poll_state: false,
             fail_next_coded_poll: None,
             lose_coded_polls: 0,
@@ -901,6 +904,15 @@ impl State {
                 _ => return Err(fail("invalid")),
             },
         };
+        // The device mark: 32 bytes, and only with the kind (key 3, so
+        // only at 1.1); anything else is `invalid`, as Plus answers.
+        let mark: Option<[u8; 32]> = match f.optional(7) {
+            None => None,
+            Some(Value::Bytes(m)) if kind.is_some() => {
+                Some(m.try_into().map_err(|_| fail("invalid"))?)
+            }
+            Some(_) => return Err(fail("invalid")),
+        };
         f.finish()?;
         let target = target.filter(|_| {
             matches!(
@@ -912,6 +924,7 @@ impl State {
         if platform.is_empty() || platform.len() > 64 {
             return Err(fail("invalid"));
         }
+        self.start_marks.push(mark);
         let id: [u8; 16] = random_bytes();
         let code: String = random_bytes::<8>()
             .iter()
@@ -2681,6 +2694,12 @@ impl PlusStandIn {
             .values()
             .find(|l| l.code == user_code)
             .and_then(|l| l.verifier_hash)
+    }
+
+    /// The device mark (`link/start` key 7) of every link start taken, in
+    /// order: `None` for a start without one.
+    pub fn link_start_marks(&self) -> Vec<Option<[u8; 32]>> {
+        self.s().start_marks.clone()
     }
 
     /// How `link/start` takes a return target (default: served).

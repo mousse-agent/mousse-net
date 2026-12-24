@@ -511,6 +511,48 @@ pub const LINK_START_VERIFIER_HASH: u64 = 5;
 /// `#v=<verifier>` added.
 pub const LINK_START_BROWSER_URL: u64 = 6;
 
+/// `link/start` key 7: the device mark ([`device_mark`], a 32-byte byte
+/// string), only with key 3, the kind (so only at API 1.1); Plus answers
+/// `invalid` to a mark without a kind. Plus finds a live entry of the
+/// same account, kind and mark and asks the owner whether this sign-in
+/// replaces it (mousse `docs/plans/plus-device-replace.md`).
+pub const LINK_START_DEVICE_MARK: u64 = 7;
+
+/// The domain the device mark is hashed under.
+pub const DEVICE_MARK_DOMAIN: &str = "mousse-plus-device-mark-v1";
+
+/// Each part as a 4-byte big-endian length and its bytes, one after the
+/// other: `lp(a) ‖ lp(b) ‖ …`. `None` when a part is longer than a 4-byte
+/// length can say.
+pub fn length_prefixed(parts: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(parts.iter().map(|p| 4 + p.len()).sum());
+    for part in parts {
+        out.extend_from_slice(&u32::try_from(part.len()).ok()?.to_be_bytes());
+        out.extend_from_slice(part);
+    }
+    Some(out)
+}
+
+/// The device mark: `SHA-256("mousse-plus-device-mark-v1" ‖ lp(origin) ‖
+/// kind ‖ lp(source) ‖ lp(scope))`, `lp` as in [`length_prefixed`] and
+/// `kind` the account kind code as one byte (0 a client app, 1 a
+/// computer). `origin` is the Plus origin as
+/// [`crate::http::Origin::mark_origin`] writes it, so two Plus servers
+/// never see the same mark. `source` is what outlives the device's Mousse
+/// data (the OS machine id and user on a computer, `ANDROID_ID` on
+/// Android) and `scope` what keeps two installs or profiles on it apart;
+/// neither leaves the device. `None` when a part is too long for its
+/// length.
+pub fn device_mark(origin: &str, kind: u8, source: &[u8], scope: &[u8]) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(DEVICE_MARK_DOMAIN.as_bytes());
+    h.update(length_prefixed(&[origin.as_bytes()])?);
+    h.update([kind]);
+    h.update(length_prefixed(&[source, scope])?);
+    Some(h.finalize().into())
+}
+
 /// The phone app's return target.
 pub const APP_RETURN_TARGET: &str = "com.ryspa.mousse:/plus/return";
 
@@ -544,13 +586,15 @@ pub fn return_target_ok(target: &str) -> bool {
 }
 
 /// The `link/start` body: `{1: Plus public key, 2: platform}`; key 3, the
-/// device kind, only on a request at API 1.1; and for a link through the
-/// browser `{4: return target, 5: SHA-256(verifier)}`.
+/// device kind, only on a request at API 1.1; for a link through the
+/// browser `{4: return target, 5: SHA-256(verifier)}`; and key 7, the
+/// device mark, when the device has one (Plus takes it only with key 3).
 pub fn link_start(
     plus_key: &PublicKey,
     platform: &str,
     kind: Option<u64>,
     returning: Option<(&str, &[u8; 32])>,
+    mark: Option<&[u8; 32]>,
 ) -> Vec<u8> {
     let mut fields = vec![
         (1, bytes(plus_key.as_bytes())),
@@ -562,6 +606,9 @@ pub fn link_start(
     if let Some((target, verifier_hash)) = returning {
         fields.push((LINK_START_RETURN_TARGET, Value::Text(target.into())));
         fields.push((LINK_START_VERIFIER_HASH, bytes(verifier_hash)));
+    }
+    if let Some(mark) = mark {
+        fields.push((LINK_START_DEVICE_MARK, bytes(mark)));
     }
     map(fields)
 }

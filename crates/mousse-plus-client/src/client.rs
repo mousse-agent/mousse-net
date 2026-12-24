@@ -515,6 +515,8 @@ pub struct Plus {
     told: Mutex<Option<PlusState>>,
     /// The account kind a new link declares (account trust, API 1.1).
     link_kind: Mutex<Option<u64>>,
+    /// The device mark's source and scope ([`Plus::set_device_source`]).
+    device_source: Mutex<Option<(Vec<u8>, Vec<u8>)>>,
     /// Told before the link changes (approval, unlink, a forgotten link).
     link_hook: Mutex<Option<LinkHook>>,
     /// Serializes link transitions and publication of data tied to a link.
@@ -637,6 +639,7 @@ impl Plus {
             hosting: Mutex::new(Hosting::Unused),
             told: Mutex::new(None),
             link_kind: Mutex::new(None),
+            device_source: Mutex::new(None),
             link_hook: Mutex::new(None),
             link_mutation: Mutex::new(()),
             #[cfg(test)]
@@ -1519,7 +1522,9 @@ impl Plus {
     /// One `link/start` call. With an account kind set it goes at API 1.1
     /// with key 3 (account trust, docs/account-trust-design.md §4.4, so the
     /// approval page shows what this device is); a Plus without 1.1
-    /// answers `version`, and the start goes again at 1.0 without it.
+    /// answers `version`, and the start goes again at 1.0 without it. The
+    /// device mark (key 7), when there is one ([`Plus::device_mark`]),
+    /// goes only with the kind: Plus refuses a mark without one.
     async fn start_call(
         &self,
         plus_key: &PublicKey,
@@ -1527,8 +1532,10 @@ impl Plus {
         returning: Option<(&str, &[u8; 32])>,
     ) -> Result<Answer, Failure> {
         let kind = *self.link_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let mark = self.device_mark(kind);
+        let mark = mark.as_ref();
         if let Some(kind) = kind {
-            let body = proto::link_start(plus_key, platform, Some(kind), returning);
+            let body = proto::link_start(plus_key, platform, Some(kind), returning, mark);
             match self
                 .call_at(
                     "/v1/link/start",
@@ -1544,9 +1551,21 @@ impl Plus {
                 other => return other,
             }
         }
-        let body = proto::link_start(plus_key, platform, None, returning);
+        let body = proto::link_start(plus_key, platform, None, returning, None);
         self.call("/v1/link/start", Some(&body), None, Replay::Never)
             .await
+    }
+
+    /// The device mark a new link of `kind` sends (`link/start` key 7):
+    /// only with both an account kind ([`Plus::set_link_kind`]) and a
+    /// device source ([`Plus::set_device_source`]), bound to this client's
+    /// Plus origin. A client with account access off sets no kind and
+    /// sends no mark.
+    fn device_mark(&self, kind: Option<u64>) -> Option<[u8; 32]> {
+        let kind = u8::try_from(kind?).ok()?;
+        let source = self.device_source.lock().unwrap_or_else(|e| e.into_inner());
+        let (source, scope) = source.as_ref()?;
+        proto::device_mark(&self.transport.origin().mark_origin(), kind, source, scope)
     }
 
     /// Key 6 of a `link/start` answer, the browser URL: `https://`, or
@@ -1829,6 +1848,16 @@ impl Plus {
     /// 1 computer; docs/account-trust-design.md §3).
     pub fn set_link_kind(&self, kind: u64) {
         *self.link_kind.lock().unwrap_or_else(|e| e.into_inner()) = Some(kind);
+    }
+
+    /// What this device's mark is made from, sent with every new link once
+    /// a link kind is set too ([`proto::device_mark`]): `source` outlives
+    /// the device's Mousse data (on a computer the OS machine id and user,
+    /// on Android `ANDROID_ID`), and `scope` keeps installs or profiles
+    /// that share it apart (empty on a phone). Both stay on the device;
+    /// Plus sees only the mark. Without a call no mark is sent.
+    pub fn set_device_source(&self, source: Vec<u8>, scope: Vec<u8>) {
+        *self.device_source.lock().unwrap_or_else(|e| e.into_inner()) = Some((source, scope));
     }
 
     /// `plus.link.cancel`: stop polling and forget the link.
@@ -3885,6 +3914,47 @@ mod tests {
         assert!(standin.approve(&link.user_code).is_some());
         assert_eq!(wait_link_event(&mut rx).await["state"], "approved");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The device mark (key 7) goes with a link only when both a kind and
+    /// a device source are set, only with the kind (API 1.1), and is the
+    /// mark of this client's Plus origin, kind, source and scope.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_sends_the_device_mark_only_with_a_kind_and_a_source() {
+        let standin = crate::standin::PlusStandIn::start();
+        // A source but no kind (account access off): no mark.
+        let (source_only, _rx1, dir1) = standin_client(&standin, "marksource");
+        source_only.set_device_source(b"machine".to_vec(), b"scope".to_vec());
+        source_only.link_start().await.unwrap();
+        // A kind but no source: no mark.
+        let (kind_only, _rx2, dir2) = standin_client(&standin, "markkind");
+        kind_only.set_link_kind(1);
+        kind_only.link_start().await.unwrap();
+        assert_eq!(standin.link_start_marks(), vec![None, None]);
+        // Both: the mark.
+        let (both, _rx3, dir3) = standin_client(&standin, "markboth");
+        both.set_link_kind(1);
+        both.set_device_source(b"machine".to_vec(), b"scope".to_vec());
+        both.link_start().await.unwrap();
+        let origin = crate::http::Origin::parse(&standin.url())
+            .unwrap()
+            .mark_origin();
+        assert_eq!(origin, standin.url());
+        let want = proto::device_mark(&origin, 1, b"machine", b"scope").unwrap();
+        assert_eq!(standin.link_start_marks(), vec![None, None, Some(want)]);
+        // A Plus without 1.1 refuses the kind: the start without it carries
+        // no mark either, since Plus takes a mark only with a kind.
+        standin.serve_minor(0);
+        both.link_start().await.unwrap();
+        assert_eq!(standin.request_count("/v1/link/start"), 5);
+        assert_eq!(
+            standin.link_start_marks(),
+            vec![None, None, Some(want), None]
+        );
+        for dir in [dir1, dir2, dir3] {
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// The phone's return target: the app link, the same verifier, no

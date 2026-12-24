@@ -417,6 +417,14 @@ enum Command {
         /// address on this port and runs mDNS (docs/phase1b-design.md §1.6).
         #[arg(long, requires = "app")]
         front: bool,
+        /// What keeps this profile's device mark apart from other Mousse
+        /// installs and profiles on this computer: `default:<Mousse home>`
+        /// for an install's default profile, else the profile id. With
+        /// account access on, a Plus link sends the mark, so Plus knows
+        /// this computer again when it signs in after losing its keys.
+        /// Without it no mark is sent.
+        #[arg(long, value_name = "TEXT")]
+        device_scope: Option<String>,
         #[command(flatten)]
         headless: Headless,
     },
@@ -1203,6 +1211,7 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
             name,
             app,
             front,
+            device_scope,
             headless,
         } => {
             // A headless first start keeps the endpoint it created, and
@@ -1226,6 +1235,7 @@ async fn run(cli: Cli) -> Result<i32, Fail> {
                 app,
                 ws_port,
                 front,
+                device_scope,
             };
             serve::run(&dir, insecure, opts, created).await?;
         }

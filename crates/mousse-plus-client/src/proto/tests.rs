@@ -51,6 +51,7 @@ fn a_link_start_puts_the_return_target_at_key_4_and_its_hash_at_key_5() {
         "Linux x64",
         None,
         Some((target, &[9; 32])),
+        None,
     );
     let mut f = Fields::decode(&body).unwrap();
     assert_eq!(f.bytes(1).unwrap(), plus.public_key().as_bytes().to_vec());
@@ -59,7 +60,7 @@ fn a_link_start_puts_the_return_target_at_key_4_and_its_hash_at_key_5() {
     assert_eq!(f.text(LINK_START_RETURN_TARGET).unwrap(), target);
     assert_eq!(f.fixed::<32>(LINK_START_VERIFIER_HASH).unwrap(), [9; 32]);
     f.finish().unwrap();
-    let plain = link_start(&plus.public_key(), "Linux x64", None, None);
+    let plain = link_start(&plus.public_key(), "Linux x64", None, None, None);
     let mut f = Fields::decode(&plain).unwrap();
     f.bytes(1).unwrap();
     f.text(2).unwrap();
@@ -72,6 +73,81 @@ fn a_link_start_puts_the_return_target_at_key_4_and_its_hash_at_key_5() {
         ),
         (3, 4, 5)
     );
+}
+
+#[test]
+fn a_link_start_puts_the_device_mark_at_key_7_as_32_bytes() {
+    let plus = key(1);
+    let body = link_start(
+        &plus.public_key(),
+        "Linux x64",
+        Some(1),
+        Some(("http://127.0.0.1:4000/plus/return", &[9; 32])),
+        Some(&[7; 32]),
+    );
+    let mut f = Fields::decode(&body).unwrap();
+    f.bytes(1).unwrap();
+    f.text(2).unwrap();
+    assert_eq!(f.uint(LINK_START_KIND).unwrap(), 1);
+    f.text(LINK_START_RETURN_TARGET).unwrap();
+    f.fixed::<32>(LINK_START_VERIFIER_HASH).unwrap();
+    assert_eq!(f.fixed::<32>(LINK_START_DEVICE_MARK).unwrap(), [7; 32]);
+    f.finish().unwrap();
+    assert_eq!(LINK_START_DEVICE_MARK, 7);
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// The mark's bytes, worked out apart from the code: SHA-256 of the domain,
+/// the length-prefixed origin, the kind byte, and the length-prefixed source
+/// and scope.
+#[test]
+fn the_device_mark_hashes_origin_kind_source_and_scope() {
+    let origin = "https://plus.example.com";
+    // A computer: lp(machine id) ‖ lp(uid), and its install's scope.
+    let source =
+        length_prefixed(&[b"0123456789abcdef0123456789abcdef".as_slice(), b"1000"]).unwrap();
+    assert_eq!(
+        source,
+        unhex("0000002030313233343536373839616263646566303132333435363738396162636465660000000431303030")
+    );
+    let computer = device_mark(origin, 1, &source, b"default:/home/ana/.mousse").unwrap();
+    assert_eq!(
+        computer.to_vec(),
+        unhex("60bf2825535f29feb85dcc2b6b9305571a08868f391fd326a9acfd872885b922")
+    );
+    // A phone: its Android id, no scope.
+    let phone = device_mark(origin, 0, b"9774d56d682e549c", b"").unwrap();
+    assert_eq!(
+        phone.to_vec(),
+        unhex("5d1df3663ba098fb89d967dd5af971b175fe4d943b78f3bd41e91c318ffde9a4")
+    );
+    // Each input changes the mark: the kind, the origin, and where the
+    // source ends and the scope begins.
+    let marks = [
+        computer,
+        device_mark(origin, 0, &source, b"default:/home/ana/.mousse").unwrap(),
+        device_mark(
+            "https://plus.example.net",
+            1,
+            &source,
+            b"default:/home/ana/.mousse",
+        )
+        .unwrap(),
+        device_mark(origin, 1, &source, b"default:/home/ana/.mousse-dev").unwrap(),
+        device_mark(origin, 0, b"ab", b"c").unwrap(),
+        device_mark(origin, 0, b"a", b"bc").unwrap(),
+    ];
+    for (i, a) in marks.iter().enumerate() {
+        for b in &marks[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
 }
 
 #[test]
