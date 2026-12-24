@@ -474,7 +474,7 @@ pub struct Plus {
     settings: Settings,
     log: Log,
     link: watch::Sender<Link>,
-    link_watch: watch::Sender<Option<CurrentLink>>,
+    link_watch: watch::Sender<()>,
     cleanup: Mutex<Option<tokio::task::AbortHandle>>,
     file: Mutex<()>,
     events: mpsc::UnboundedSender<Json>,
@@ -607,7 +607,7 @@ impl Plus {
                 gen: 0,
                 state: LinkState::SignedOut,
             }),
-            link_watch: watch::Sender::new(None),
+            link_watch: watch::Sender::new(()),
             cleanup: Mutex::default(),
             file: Mutex::new(()),
             events,
@@ -630,7 +630,7 @@ impl Plus {
         });
         plus.link
             .send_modify(|link| link.state = LinkState::from_file(&plus.load()));
-        let _ = plus.link_watch.send(plus.current_link());
+        plus.link_watch.send_modify(|_| {});
         // `plus.state` tells changes from here on.
         *plus.told.lock().unwrap_or_else(|e| e.into_inner()) = Some(plus.state());
         Ok(Some(plus))
@@ -688,7 +688,7 @@ impl Plus {
         // after this returns is never overwritten by this one.
         drop(self.file.lock().unwrap_or_else(|e| e.into_inner()));
         self.link.send_modify(|_| {});
-        let _ = self.link_watch.send(None);
+        self.link_watch.send_modify(|_| {});
         if let Some(task) = self
             .cleanup
             .lock()
@@ -910,12 +910,12 @@ impl Plus {
             link.gen = link.gen.checked_add(1).expect("link generation exhausted");
             link.state = state;
         });
-        let _ = self.link_watch.send(self.current_link());
+        self.link_watch.send_modify(|_| {});
         self.tell_state();
     }
 
-    /// Watch link transitions (approval, unlink, revoke, close).
-    pub fn link_watch(&self) -> watch::Receiver<Option<CurrentLink>> {
+    /// Told of every link transition (approval, unlink, revoke, close).
+    pub fn link_watch(&self) -> watch::Receiver<()> {
         self.link_watch.subscribe()
     }
 
