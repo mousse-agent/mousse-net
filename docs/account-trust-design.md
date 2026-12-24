@@ -683,6 +683,12 @@ grant (§5.2; owner question 2).
 - `grants.list` / `peers.list` rows gain `source: 'paired'|'account'`.
 - Events: `account` (status or members changed), `account.joined` (a new
   client app appeared; drives the notice).
+- `account.device.remove {identity}` → `{removed}`: another device of the
+  account is taken off it (`POST /v1/account/unlink`), and its account
+  access here ends at once. `false` when the account does not name it. On
+  an error (`unreachable`, `rate_limited`, `no_list` while no list was read
+  in this run, `own_device`, or another word of Plus) nothing changed here.
+  A pairing made by hand is the app's to end.
 - `grant.remove` on an account grant answers `managed_by_account`;
   blocking uses the existing deny op. `account.unblock {identity}` lifts
   it: a phone on the current list is asked again at once (pending, with a

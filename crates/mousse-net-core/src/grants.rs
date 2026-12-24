@@ -1593,6 +1593,22 @@ impl GrantTable {
         Some(p.clone())
     }
 
+    /// `identity` was taken off the account: what the installed list said of
+    /// it ends now, as the next list ends it. Its account grant goes, it no
+    /// longer waits for Allow, and dialing here asks nobody. A pairing stays.
+    pub fn end_account_device(&mut self, identity: &IdentityPublicKey) -> Vec<GrantEvent> {
+        self.account_choices.remove(identity);
+        self.computer_ways.remove(identity);
+        self.account_pending.remove(identity);
+        self.account_blocked.remove(identity);
+        self.account_computers.remove(identity);
+        self.account_requested.remove(identity);
+        match self.by_identity.get(identity).copied() {
+            Some(id) if self.grants[&id].source != GrantSource::Local => self.remove(id),
+            _ => Vec::new(),
+        }
+    }
+
     /// Put back stored account choices after [`GrantTable::restore`]. A
     /// choice of a denied identity is dropped; two choices for one identity
     /// are [`GrantError::Inconsistent`]. A kept grant id at or above the
@@ -2991,6 +3007,33 @@ mod account_tests {
         t.sync_account(&list(&[&w.me], 3), &me, NOW);
         assert!(t.live_grant(&other, NOW).is_none());
         t.sync_account(&l, &me, NOW);
+        assert!(!t.is_account_pending(&other));
+    }
+
+    /// A device taken off the account asks nobody here, before the next
+    /// list as after it: a phone that waited waits no more, and a computer
+    /// that dials again raises no request.
+    #[test]
+    fn a_device_taken_off_the_account_asks_no_more() {
+        let w = world();
+        let (phone, other) = (id(&w.phone), id(&w.other_computer));
+        let ep = w.other_computer.statement().endpoint;
+        let mut t = GrantTable::new();
+        t.sync_account(
+            &list(&[&w.me, &w.phone, &w.other_computer], 1),
+            &me_of(&w.me),
+            NOW,
+        );
+        assert!(t.is_account_pending(&phone));
+        t.end_account_device(&phone);
+        assert!(!t.is_account_pending(&phone));
+
+        assert!(t.request_account(&other, NOW));
+        t.allow_account(&other, &ep, Role::owner(), NOW).unwrap();
+        t.end_account_device(&other);
+        assert!(t.live_grant(&other, NOW).is_none());
+        assert_eq!(t.account_choices().count(), 0);
+        assert!(!t.request_account(&other, NOW), "it dials again");
         assert!(!t.is_account_pending(&other));
     }
 

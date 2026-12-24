@@ -810,6 +810,7 @@ impl State {
                     "/v1/account/approval" if minor >= 1 => self.account_approval(ep, body),
                     "/v1/account/approvals" if minor >= 1 => self.account_approvals(ep, body),
                     "/v1/account/label" if minor >= 1 => self.account_label(ep, body),
+                    "/v1/account/unlink" if minor >= 1 => self.account_unlink(ep, body),
                     _ => Err(fail("not_found")),
                 }
             }
@@ -1302,6 +1303,29 @@ impl State {
             (1, Value::Array(envelopes)),
             (2, Value::Array(labels)),
         ]))
+    }
+
+    /// Another device of the caller's account is taken off it. One that is
+    /// off already answers the same.
+    fn account_unlink(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
+        let mut f = Fields::decode(body)?;
+        let target: [u8; 16] = f.fixed(1)?;
+        f.finish()?;
+        if target == ep {
+            return Err(fail("invalid"));
+        }
+        let computer = self
+            .statement_of(&ep)
+            .is_some_and(|st| st.kind == AccountKind::Computer);
+        if !computer {
+            return Err(fail("forbidden"));
+        }
+        let account = self.endpoints[&ep].account;
+        if self.endpoints.get(&target).map(|e| e.account) != Some(account) {
+            return Err(fail("not_found"));
+        }
+        self.unlink_now(target);
+        Ok(map(vec![]))
     }
 
     fn account_label(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {

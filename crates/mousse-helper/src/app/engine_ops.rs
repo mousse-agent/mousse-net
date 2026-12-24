@@ -46,7 +46,7 @@ use serde_json::{Map, Value};
 use super::{error, Shared};
 
 /// The ops handled here.
-pub const OPS: [&str; 22] = [
+pub const OPS: [&str; 23] = [
     "removal.plan",
     "removal.confirm",
     "removal.ask.answer",
@@ -65,6 +65,7 @@ pub const OPS: [&str; 22] = [
     "plus.spaces",
     "account.status",
     "account.devices",
+    "account.device.remove",
     "account.pending",
     "account.unblock",
     "account.label",
@@ -93,6 +94,10 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
             (Some(_), "account.unblock") => return account_unblock(shared, id, map),
             (Some(a), "account.label") => return account_label(shared, a, id, map),
             (Some(_), "account.accept_shared") => return account_accept_shared(shared, id, map),
+            (Some(a), "account.device.remove") => {
+                return account_device_remove(shared, a.clone(), id, map)
+            }
+            (None, "account.device.remove") => serde_json::json!({"removed": false}),
             (None, "account.unblock" | "account.label" | "account.accept_shared") => {
                 return shared.event(error(&id, "account_off", "account access is off here"));
             }
@@ -270,6 +275,49 @@ fn account_unblock(shared: &Arc<Shared>, id: Value, map: &Map<String, Value>) {
         account.announce(&shared.engine);
     }
     shared.event(serde_json::json!({ "ev": "account" }));
+}
+
+/// `account.device.remove {identity}`: take another device of this
+/// computer's account, a computer or a phone, off the account. Answers
+/// `{removed: true}` once Plus took it off and its account access here
+/// ended; `{removed: false}`, asking nobody, when the account does not name
+/// it. Any error leaves everything here as it was: the words of `plus.*`,
+/// and `own_device`, or `no_list` while the device list was not read in
+/// this run.
+fn account_device_remove(
+    shared: &Arc<Shared>,
+    account: Arc<crate::plus::account::Account>,
+    id: Value,
+    map: &Map<String, Value>,
+) {
+    let Some(Ok(identity)) = map
+        .get("identity")
+        .and_then(Value::as_str)
+        .map(identity_from_hex)
+    else {
+        return shared.event(error(
+            &id,
+            "bad_request",
+            "account.device.remove needs identity (hex)",
+        ));
+    };
+    let Some(plus) = shared.engine.plus().cloned() else {
+        return shared.event(serde_json::json!({"re": id, "removed": false}));
+    };
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let out = match account
+            .remove_device(&shared.engine, &plus, &identity)
+            .await
+        {
+            Ok(removed) => serde_json::json!({"re": id, "removed": removed}),
+            Err(e) => match e.local_code() {
+                Some(code @ ("own_device" | "no_list")) => error(&id, code, e.to_string()),
+                _ => failure(&id, &e),
+            },
+        };
+        shared.event(out);
+    });
 }
 
 /// A failed `plus.*` op: `error` is the word, `reason` the text, and a
