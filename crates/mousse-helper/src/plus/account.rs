@@ -496,6 +496,11 @@ pub struct Account {
     view: Mutex<Option<(u64, VerifiedList, Me, bool)>>,
     /// Wakes the approvals fetcher: a list was installed.
     fetch: tokio::sync::Notify,
+    /// The devices (endpoint ids) taken off the account here in this run
+    /// ([`Account::remove_device`]): a list Plus signed before that, and
+    /// answered after it, names them for nothing. A device that signs in
+    /// again has a new id.
+    taken_off: Mutex<std::collections::BTreeSet<EndpointId>>,
 }
 
 /// The timing of the installed list, all of it scoped to one account
@@ -583,7 +588,91 @@ impl Account {
             shared: Arc::new(super::shared_allow::Shared::load(dir)),
             view: Mutex::new(None),
             fetch: tokio::sync::Notify::new(),
+            taken_off: Mutex::new(std::collections::BTreeSet::new()),
         })
+    }
+
+    /// Take `identity`, another device of this computer's account, off that
+    /// account (`POST /v1/account/unlink`). Plus answers first; then the
+    /// device's account access here ends at once, not with the next list.
+    /// `Ok(false)`: the account does not name that device, nothing to do.
+    /// On an error nothing changed here. A stop after Plus answered leaves
+    /// no access either: account grants are only ever given from a list
+    /// Plus answers in the same run.
+    pub async fn remove_device(
+        &self,
+        engine: &Engine,
+        plus: &Plus,
+        identity: &IdentityPublicKey,
+    ) -> Result<bool, Failure> {
+        if *identity == engine.signer.public_key() {
+            return Err(Failure::local(
+                "own_device",
+                "this computer signs out, it is not removed",
+            ));
+        }
+        let own = fixed::<16>(&self.snapshot().endpoint);
+        let (Some(endpoint), true) = (own, plus.is_linked()) else {
+            return Ok(false);
+        };
+        let bound = Bound::new(plus, self, endpoint, engine.host.account_epoch());
+        let who = hex(identity.as_bytes());
+        let target = {
+            let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            if s.order.is_none() {
+                return Err(Failure::local(
+                    "no_list",
+                    "the account's device list is not read yet",
+                ));
+            }
+            s.members
+                .iter()
+                .find(|m| m["identity"] == who.as_str())
+                .and_then(|m| m["endpoint"].as_str())
+                .and_then(|e| fixed::<16>(&Some(e.to_owned())))
+        };
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        let still = || bound.holds();
+        let answer = plus.account_unlink_for(endpoint, &still, &target).await;
+        bound.settle(answer)?;
+        self.taken_off
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(EndpointId(target));
+        // Its grant and its card are ended in memory whether the save works
+        // or not, and the next list ends them again.
+        if let Err(e) = engine.host.revoke_account_device(identity) {
+            applog::line(format!("account trust: grant table not saved: {e}"));
+        }
+        self.pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p| p.identity != *identity);
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .members
+            .retain(|m| m["identity"] != who.as_str());
+        engine.event(json!({ "ev": "account" }));
+        Ok(true)
+    }
+
+    /// [`verify_list`], without the devices taken off the account here.
+    fn check_list(
+        &self,
+        bytes: &[u8],
+        pin: &KeyPin,
+        me: &Me,
+        last: Option<&Last>,
+        now: UnixTime,
+    ) -> Result<VerifiedList, ListError> {
+        let mut list = verify_list(bytes, pin, me, last, now, skew())?;
+        let gone = self.taken_off.lock().unwrap_or_else(|e| e.into_inner());
+        list.members
+            .retain(|m| !gone.contains(&m.member.statement().endpoint));
+        Ok(list)
     }
 
     // ----- Approval of account phones (docs/account-trust-design.md §15) --
@@ -1870,13 +1959,13 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
     // The wall and monotonic clocks, sampled together before the list is
     // checked: its deadline and half-life are counted from this sample.
     let (now, mono) = (engine.clock.now(), engine.clock.mono());
-    let mut checked = verify_list(&list, &pin, &me, last.as_ref(), now, skew());
+    let mut checked = account.check_list(&list, &pin, &me, last.as_ref(), now);
     if checked == Err(ListError::UnknownKey) {
         // A rotation: follow the chain from the pinned key (§4.3).
         match pin.advance(&keys(&bound).await?) {
             Ok(next) => {
                 pin = next;
-                checked = verify_list(&list, &pin, &me, last.as_ref(), now, skew());
+                checked = account.check_list(&list, &pin, &me, last.as_ref(), now);
                 if checked.is_err() {
                     // The installed list again, under the new pin, in
                     // memory first: grants it no longer supports go now.
@@ -1888,7 +1977,8 @@ async fn round(engine: &Engine, plus: &Plus, account: &Account) -> Result<Next, 
                             .map(|(l, _)| l.clone())
                     };
                     let installed = installed_list.as_ref().and_then(|l| {
-                        verify_list(l, &pin, &me, None, now, skew())
+                        account
+                            .check_list(l, &pin, &me, None, now)
                             .ok()
                             .map(|v| (v, l.clone()))
                     });

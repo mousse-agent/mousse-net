@@ -10,7 +10,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use account_device::device;
-use common::plus_standin::PlusStandIn;
+use common::plus_standin::{PlusStandIn, STANDIN_ACCOUNT};
 use common::*;
 use mousse_net_core::account::AccountKind;
 use serde_json::{json, Value};
@@ -931,4 +931,130 @@ fn an_old_expiry_never_overwrites_a_new_bindings_status() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn remove_device(app: &mut App, identity: &str) -> Value {
+    app.request("account.device.remove", json!({"identity": identity}))
+}
+
+fn is_listed(app: &mut App, identity: &str) -> bool {
+    app.call("account.devices", json!({}))["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["identity"] == identity)
+}
+
+/// `account.device.remove`: Plus takes the phone off the account, and its
+/// access here is over with the answer. A list signed before that, which
+/// comes after it, does not let it in again; nor does a restart.
+#[test]
+fn a_device_taken_off_the_account_here_has_no_access_from_then_on() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-take-off");
+    let (mut app, _) = computer_with_ep(&end, &standin, &[]);
+    let d = device(&standin, AccountKind::ClientApp);
+    let other = device(&standin, AccountKind::ClientApp).identity;
+    for phone in [&d.identity, &other] {
+        wait_grant(&mut app, phone, "both phones are let in", |g| g.is_some());
+    }
+    // The list that still names both is what Plus answers from now on.
+    standin.serve_account_list(Some(standin.account_list(STANDIN_ACCOUNT)));
+
+    let reply = remove_device(&mut app, &d.identity);
+    assert_eq!(reply["removed"], true, "{reply}");
+    assert!(!standin.linked_endpoints().contains(&d.endpoint));
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        assert!(grant_of(&mut app, &d.identity).is_none(), "let in again");
+        assert!(!is_listed(&mut app, &d.identity), "still listed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        grant_of(&mut app, &other).is_some(),
+        "the other phone stays"
+    );
+
+    // Asked once more, it is gone already, and nobody is asked.
+    let asked = standin.request_count("/v1/account/unlink");
+    let again = remove_device(&mut app, &d.identity);
+    assert_eq!(again["removed"], false, "{again}");
+    assert_eq!(standin.request_count("/v1/account/unlink"), asked);
+
+    standin.serve_account_list(None);
+    drop(app);
+    let url = standin.url();
+    let mut app = end.app(
+        "account",
+        &[
+            ("PLUS_URL", url.as_str()),
+            ("PLUS_RETRY_FIRST_MS", "100"),
+            ("PLUS_ACCOUNT_POLL_SECS", "1"),
+        ],
+    );
+    app.hello();
+    wait_grant(&mut app, &other, "the other phone is back", |g| g.is_some());
+    assert!(grant_of(&mut app, &d.identity).is_none());
+}
+
+/// Nothing changes when Plus does not take the device off: it is asked and
+/// refuses, has a limit, or was never reached in this run.
+#[test]
+fn a_device_stays_when_plus_does_not_take_it_off() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-take-off-fails");
+    let (mut app, _) = computer_with_ep(&end, &standin, &[]);
+    let d = device(&standin, AccountKind::ClientApp);
+    wait_grant(&mut app, &d.identity, "let in", |g| g.is_some());
+    let stays = |app: &mut App, word: &str| {
+        let reply = remove_device(app, &d.identity);
+        assert_eq!(reply["error"], word, "{reply}");
+        assert!(grant_of(app, &d.identity).is_some(), "after {word}");
+        assert!(is_listed(app, &d.identity), "after {word}");
+    };
+    standin.refuse_path("/v1/account/unlink", Some("internal"));
+    stays(&mut app, "internal");
+    standin.refuse_path("/v1/account/unlink", None);
+    standin.rate_limit_next("/v1/account/unlink", Some(60), 60);
+    stays(&mut app, "rate_limited");
+    assert!(standin.linked_endpoints().contains(&d.endpoint));
+
+    // No list was read in this run: whether it is on the account is not known.
+    standin.refuse_all(Some("internal"));
+    drop(app);
+    let url = standin.url();
+    let mut app = end.app(
+        "account",
+        &[("PLUS_URL", url.as_str()), ("PLUS_RETRY_FIRST_MS", "100")],
+    );
+    app.hello();
+    let reply = remove_device(&mut app, &d.identity);
+    assert_eq!(reply["error"], "no_list", "{reply}");
+}
+
+/// Only another device the account names is taken off it: never this
+/// computer itself, one of nobody's, or anything while signed out.
+#[test]
+fn only_a_device_of_the_account_is_taken_off_it() {
+    let standin = PlusStandIn::start();
+    let end = Endpoint::init("account-take-off-whose");
+    let (mut app, own) = computer_with_ep(&end, &standin, &[]);
+    let phone = device(&standin, AccountKind::ClientApp).identity;
+    wait_grant(&mut app, &phone, "let in", |g| g.is_some());
+
+    let me = app.identity.clone();
+    let reply = remove_device(&mut app, &me);
+    assert_eq!(reply["error"], "own_device", "{reply}");
+    let stranger = device(&PlusStandIn::start(), AccountKind::ClientApp).identity;
+    let reply = remove_device(&mut app, &stranger);
+    assert_eq!(reply["removed"], false, "{reply}");
+    let reply = remove_device(&mut app, "zz");
+    assert_eq!(reply["error"], "bad_request", "{reply}");
+    assert_eq!(standin.request_count("/v1/account/unlink"), 0);
+    assert!(standin.linked_endpoints().contains(&own));
+
+    app.call("plus.unlink", json!({}));
+    let reply = remove_device(&mut app, &phone);
+    assert_eq!(reply["removed"], false, "{reply}");
+    assert_eq!(standin.request_count("/v1/account/unlink"), 0);
 }

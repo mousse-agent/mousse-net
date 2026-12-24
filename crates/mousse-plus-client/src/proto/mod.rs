@@ -571,6 +571,11 @@ pub fn unlink_request(request_id: &[u8; 16]) -> Vec<u8> {
     map(vec![(1, bytes(request_id))])
 }
 
+/// `POST /v1/account/unlink` (API 1.1): `{1: endpoint id}`.
+pub fn account_unlink_request(endpoint: &[u8; 16]) -> Vec<u8> {
+    map(vec![(1, bytes(endpoint))])
+}
+
 /// `POST /v1/relay-admission`: `{1: request id, 2: relay id, 3:
 /// registration key, 4: handle proof}` ([`handle_proof`]).
 pub fn admission_request(
