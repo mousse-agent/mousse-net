@@ -170,6 +170,149 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// Outcome of opening a streaming HTTP/1.1 response.
+pub enum StreamOpen {
+    /// `200 OK`; read body chunks incrementally with [`EventStream::read_exact`].
+    Open(EventStream),
+    /// Non-200 HTTP answer (bounded CBOR error body already read).
+    Error(Response),
+}
+
+/// An open HTTP/1.1 streaming response body (supports both
+/// `Transfer-Encoding: chunked` and unframed `Connection: close`).
+pub struct EventStream {
+    conn: Conn,
+    raw: Vec<u8>,
+    chunked: bool,
+    chunk_remaining: usize,
+    chunk_need_crlf: bool,
+    eof: bool,
+    content_type: Option<String>,
+}
+
+impl EventStream {
+    /// The `Content-Type` header sent by Plus, if any.
+    pub fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+
+    /// Fill `out` completely from the decoded response body.
+    /// Returns `Ok(true)` when filled, `Ok(false)` on clean EOF with zero
+    /// bytes read for this call, or `Err` on truncation / framing error / I/O error.
+    pub async fn read_exact(&mut self, out: &mut [u8]) -> Result<bool, TransportError> {
+        let mut filled = 0;
+        while filled < out.len() {
+            let n = self.read_body(&mut out[filled..]).await?;
+            if n == 0 {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(TransportError::Io("stream frame cut short".into()));
+            }
+            filled += n;
+        }
+        Ok(true)
+    }
+
+    async fn read_body(&mut self, out: &mut [u8]) -> Result<usize, TransportError> {
+        if self.eof {
+            return Ok(0);
+        }
+        if !self.chunked {
+            if !self.raw.is_empty() {
+                let n = out.len().min(self.raw.len());
+                out[..n].copy_from_slice(&self.raw[..n]);
+                self.raw.drain(..n);
+                return Ok(n);
+            }
+            let n = self
+                .conn
+                .read(out)
+                .await
+                .map_err(|e| TransportError::Io(e.to_string()))?;
+            if n == 0 {
+                self.eof = true;
+            }
+            return Ok(n);
+        }
+        // Incremental chunked transfer decoding (bounded header lines).
+        loop {
+            if self.chunk_remaining > 0 {
+                if !self.raw.is_empty() {
+                    let n = out.len().min(self.chunk_remaining).min(self.raw.len());
+                    out[..n].copy_from_slice(&self.raw[..n]);
+                    self.raw.drain(..n);
+                    self.chunk_remaining -= n;
+                    if self.chunk_remaining == 0 {
+                        self.chunk_need_crlf = true;
+                    }
+                    return Ok(n);
+                }
+                self.fill_raw().await?;
+                if self.eof {
+                    return Err(TransportError::Io("chunked stream cut short".into()));
+                }
+                continue;
+            }
+            if self.chunk_need_crlf {
+                if self.raw.len() < 2 {
+                    self.fill_raw().await?;
+                    if self.eof {
+                        return Err(TransportError::Io("chunked stream missing CRLF".into()));
+                    }
+                    continue;
+                }
+                if &self.raw[..2] != b"\r\n" {
+                    return Err(TransportError::Io("malformed chunk terminator".into()));
+                }
+                self.raw.drain(..2);
+                self.chunk_need_crlf = false;
+                continue;
+            }
+            if let Some(pos) = self.raw.windows(2).position(|w| w == b"\r\n") {
+                if pos > 64 {
+                    return Err(TransportError::Io("chunk size line too long".into()));
+                }
+                let line = std::str::from_utf8(&self.raw[..pos])
+                    .map_err(|_| TransportError::Io("malformed chunk size".into()))?;
+                let size_text = line.split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_text, 16)
+                    .map_err(|_| TransportError::Io("malformed chunk size".into()))?;
+                self.raw.drain(..pos + 2);
+                if size == 0 {
+                    // Terminating zero chunk.
+                    self.eof = true;
+                    return Ok(0);
+                }
+                self.chunk_remaining = size;
+                continue;
+            }
+            if self.raw.len() > 64 {
+                return Err(TransportError::Io("chunk size line too long".into()));
+            }
+            self.fill_raw().await?;
+            if self.eof {
+                return Err(TransportError::Io("chunked stream cut short".into()));
+            }
+        }
+    }
+
+    async fn fill_raw(&mut self) -> Result<(), TransportError> {
+        let mut buf = [0u8; 4096];
+        let n = self
+            .conn
+            .read(&mut buf)
+            .await
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        if n == 0 {
+            self.eof = true;
+        } else {
+            self.raw.extend_from_slice(&buf[..n]);
+        }
+        Ok(())
+    }
+}
+
 /// Sends requests to one Plus origin.
 pub struct Transport {
     origin: Origin,
@@ -531,6 +674,230 @@ impl Transport {
         head.push_str("\r\n");
         head
     }
+
+    /// Open a streaming `POST` request (`Accept: application/octet-stream`).
+    /// Connect, write, header read, and any non-200 error body read are bounded
+    /// by `timeout`; once `200 OK` headers arrive, the returned [`EventStream`]
+    /// has no overall body timeout.
+    pub async fn open_stream(
+        &self,
+        path: &str,
+        body: &[u8],
+        authorization: Option<&str>,
+        minor: u32,
+        gate: Option<Gate<'_>>,
+    ) -> Result<StreamOpen, TransportError> {
+        if body.len() > REQUEST_MAX {
+            return Err(TransportError::TooLarge);
+        }
+        let version = if minor == 0 {
+            API_VERSION.to_owned()
+        } else {
+            format!("1.{minor}")
+        };
+        let mut head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\n{API_HEADER}: {version}\r\nAccept: application/octet-stream\r\nConnection: close\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\n",
+            self.origin.authority(),
+            body.len()
+        );
+        if let Some(auth) = authorization {
+            head.push_str(&format!("Authorization: {auth}\r\n"));
+        }
+        head.push_str("\r\n");
+
+        let deadline = Instant::now() + self.timeout;
+        let addrs = tokio::time::timeout_at(deadline, self.addresses())
+            .await
+            .unwrap_or(Err(TransportError::Timeout))?;
+        let mut failed: Option<SocketAddr> = None;
+        for round in 0..2 {
+            let left: Vec<SocketAddr> = match failed {
+                Some(f) => addrs.iter().copied().filter(|a| *a != f).collect(),
+                None => addrs.clone(),
+            };
+            let again = round == 0 && left.len() > 1;
+            let budget = deadline.saturating_duration_since(Instant::now());
+            let won = self
+                .pool
+                .race(left, budget, |addr| self.connect(addr))
+                .await
+                .map_err(|e| {
+                    self.forget_lookup();
+                    e.last().cloned().unwrap_or(TransportError::Timeout)
+                })?;
+            let until = match again {
+                true => deadline.min(Instant::now() + self.timeout / 2),
+                false => deadline,
+            };
+            let opened = tokio::time::timeout_at(
+                until,
+                open_stream_on(won.conn, &head, body, self.answer_max, gate),
+            )
+            .await
+            .unwrap_or(Err(SendFailed {
+                error: TransportError::Timeout,
+                answered: false,
+            }));
+            match opened {
+                Ok(StreamOpen::Error(response)) if matches!(response.status, 502..=504) => {
+                    self.pool.ended(&won.target, won.established, Ended::Failed);
+                    if !again {
+                        return Ok(StreamOpen::Error(response));
+                    }
+                    (self.log)(&format!(
+                        "Plus at {} answered {}; opening event stream once more",
+                        won.target, response.status
+                    ));
+                }
+                Ok(StreamOpen::Error(response)) => {
+                    self.pool.ended(&won.target, won.established, Ended::Closed);
+                    return Ok(StreamOpen::Error(response));
+                }
+                Ok(StreamOpen::Open(stream)) => {
+                    self.pool.ended(&won.target, won.established, Ended::Closed);
+                    return Ok(StreamOpen::Open(stream));
+                }
+                Err(f) => {
+                    let failure =
+                        matches!(f.error, TransportError::Io(_) | TransportError::Timeout);
+                    if failure {
+                        self.pool.ended(&won.target, won.established, Ended::Failed);
+                    }
+                    if !failure || !again || f.answered {
+                        return Err(f.error);
+                    }
+                    (self.log)(&format!(
+                        "Plus stream open to {} failed before an answer; trying next address",
+                        won.target
+                    ));
+                }
+            }
+            failed = Some(won.target);
+        }
+        Err(TransportError::Timeout)
+    }
+}
+
+async fn open_stream_on(
+    mut stream: Conn,
+    head: &str,
+    body: &[u8],
+    answer_max: usize,
+    gate: Option<Gate<'_>>,
+) -> Result<StreamOpen, SendFailed> {
+    let before = |e: std::io::Error| SendFailed {
+        error: TransportError::Io(e.to_string()),
+        answered: false,
+    };
+    let mut out = head.as_bytes().to_vec();
+    out.extend_from_slice(body);
+    if gate.is_some_and(|g| !g()) {
+        return Err(SendFailed {
+            error: TransportError::Withdrawn,
+            answered: false,
+        });
+    }
+    stream.write_all(&out).await.map_err(before)?;
+    stream.flush().await.map_err(before)?;
+
+    let after = |error: TransportError| SendFailed {
+        error,
+        answered: true,
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 16_384 {
+            return Err(after(TransportError::Io(
+                "response headers too large".into(),
+            )));
+        }
+        let n = match stream.read(&mut chunk).await {
+            Ok(n) => n,
+            Err(e) if buf.is_empty() => return Err(before(e)),
+            Err(e) => return Err(after(TransportError::Io(e.to_string()))),
+        };
+        if n == 0 {
+            return if buf.is_empty() {
+                Err(SendFailed {
+                    error: TransportError::Io("closed before an answer".into()),
+                    answered: false,
+                })
+            } else {
+                Err(after(TransportError::Io(
+                    "malformed answer: no header end".into(),
+                )))
+            };
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let bad = |why: &str| after(TransportError::Io(format!("malformed answer: {why}")));
+    let head_str = std::str::from_utf8(&buf[..head_end]).map_err(|_| bad("header not text"))?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| bad("no status line"))?;
+    let mut parts = status_line.splitn(3, ' ');
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(bad("not HTTP/1"));
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| bad("no status"))?;
+    let mut chunked = false;
+    let mut content_type = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(bad("header line"));
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.to_owned());
+        }
+    }
+
+    if status == 200 {
+        let leftover = buf.split_off(head_end + 4);
+        return Ok(StreamOpen::Open(EventStream {
+            conn: stream,
+            raw: leftover,
+            chunked,
+            chunk_remaining: 0,
+            chunk_need_crlf: false,
+            eof: false,
+            content_type,
+        }));
+    }
+
+    // Non-200 error answer: read bounded body completely and parse.
+    loop {
+        if let Some(response) = parse(&buf, false, answer_max).map_err(after)? {
+            return Ok(StreamOpen::Error(response));
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| after(TransportError::Io(e.to_string())))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > answer_max + 16_384 {
+            return Err(after(TransportError::Io("answer too large".into())));
+        }
+    }
+    let response = parse(&buf, true, answer_max)
+        .map_err(after)?
+        .ok_or_else(|| bad("answer cut short"))?;
+    Ok(StreamOpen::Error(response))
 }
 
 async fn send<S: AsyncRead + AsyncWrite + Unpin>(
