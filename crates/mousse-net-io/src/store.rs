@@ -33,6 +33,7 @@ use mousse_net_core::grants::{
 };
 use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::{InvitationId, JoinerRecord};
+use mousse_net_core::relay_endpoint::RelayRoute;
 use mousse_net_core::route_select::WaySet;
 use mousse_net_core::UnixTime;
 use serde::{Deserialize, Serialize};
@@ -963,7 +964,8 @@ pub const APPROVAL_SOURCE_TICKET: &str = "ticket";
 /// (`peer.addresses.set`).
 pub const APPROVAL_SOURCE_OWNER: &str = "owner";
 /// `source` of a tombstone: the owner removed this destination, so it is
-/// never dialled again for that peer, whoever offers it.
+/// never dialled again for that peer, whoever offers it, until the owner
+/// adds it again, pairs over it again or forgets the peer.
 pub const APPROVAL_SOURCE_REMOVED: &str = "removed";
 
 /// A destination the owner approved for a peer (Phase 1b §1.3).
@@ -1053,9 +1055,32 @@ impl ApprovalStore {
         Ok(true)
     }
 
-    /// Remove every approval for the peer `identity` (hex). Its tombstones
-    /// stay: a route the owner removed stays removed if the peer is paired
-    /// again.
+    /// A pairing with `entry`'s peer went over `entry`'s destination: if the
+    /// owner had removed that route, it is approved again. Every other
+    /// removed route stays removed.
+    pub fn paired_over(&self, held: &PeersLock<'_>, entry: &Approval) -> Result<(), NetError> {
+        self.update(held, |list| {
+            for a in list.iter_mut() {
+                if a.identity == entry.identity
+                    && a.destination == entry.destination
+                    && a.source == APPROVAL_SOURCE_REMOVED
+                {
+                    *a = entry.clone();
+                }
+            }
+        })
+        .map(|_| ())
+    }
+
+    /// The peer `identity` (hex) is forgotten: its approvals go, and so do
+    /// its tombstones, which would keep a later pairing off those routes.
+    pub fn forget_identity(&self, held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
+        self.update(held, |list| list.retain(|a| a.identity != identity))
+            .map(|_| ())
+    }
+
+    /// Remove every approval for the peer `identity` (hex), which this
+    /// device may still use. Its tombstones stay.
     pub fn remove_identity(&self, _held: &PeersLock<'_>, identity: &str) -> Result<(), NetError> {
         let mut list = self.load()?;
         let before = list.len();
@@ -1106,6 +1131,17 @@ pub struct CompletionRecord {
     /// and in records from before it; a helper from before it ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<CompletionRelay>,
+}
+
+impl CompletionRecord {
+    /// The destination the join went over, as an approval names it.
+    pub fn paired_over(&self) -> Option<String> {
+        let hint = self.peer.last_route.as_deref()?;
+        Some(match RelayRoute::parse_hint(hint) {
+            Some(route) => route.endpoint.destination(),
+            None => hint.to_owned(),
+        })
+    }
 }
 
 /// The relay part of a [`CompletionRecord`]: the writes a "Send link" join
@@ -1233,8 +1269,9 @@ impl CompletionStore {
         Ok(removed)
     }
 
-    /// The owner disallowed `destination` for the host `identity` (hex):
-    /// take it out of that host's records, so no replay approves it again.
+    /// The owner disallowed or removed `destination` for the host
+    /// `identity` (hex): take it out of that host's records, so no replay
+    /// approves it again.
     pub fn drop_destination(
         &self,
         _held: &PeersLock<'_>,
@@ -1247,6 +1284,9 @@ impl CompletionStore {
             }
             let before = record.clone();
             record.approvals.retain(|a| a.destination != destination);
+            if record.paired_over().as_deref() == Some(destination) {
+                record.peer.last_route = None;
+            }
             if let Some(relay) = &mut record.relay {
                 relay.destinations.retain(|d| d != destination);
             }

@@ -422,17 +422,17 @@ impl DirectStore {
         )?;
         // A LAN literal needs no approval; a tailnet (or other) address is
         // the owner's, approved by typing it.
+        let approvals = ApprovalStore::in_dir(&self.dir);
+        let typed = Approval {
+            identity: identity.to_owned(),
+            destination: route.to_owned(),
+            source: APPROVAL_SOURCE_OWNER.into(),
+            at,
+        };
+        approvals.paired_over(held, &typed)?;
         let automatic = LocalRoute::parse(route).is_ok_and(|r| self.policy.automatic(&r));
         if !automatic {
-            ApprovalStore::in_dir(&self.dir).add(
-                held,
-                &[Approval {
-                    identity: identity.to_owned(),
-                    destination: route.to_owned(),
-                    source: APPROVAL_SOURCE_OWNER.into(),
-                    at,
-                }],
-            )?;
+            approvals.add(held, &[typed])?;
         }
         // Must-fail control (tests only): the pin alone, with no completion
         // record for `join.status`.

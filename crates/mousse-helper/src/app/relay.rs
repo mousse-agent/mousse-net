@@ -497,13 +497,9 @@ fn remove_approval(shared: &Shared, identity: &str, destination: &str) -> Result
         .map_err(|e| e.to_string())
 }
 
-/// `peer.forget` and a removal delete that peer's entries (Phase 1b §1.3);
-/// a forget also drops what this device keeps about the host's relays.
+/// `peer.forget` drops what this device keeps about the host's relays.
 pub fn forget_peer(shared: &Shared, pin: &IdentityPublicKey) {
     let key = hex(pin.as_bytes());
-    if let Ok(held) = PeerStore::in_dir(&shared.info.state_dir).lock() {
-        let _ = ApprovalStore::in_dir(&shared.info.state_dir).remove_identity(&held, &key);
-    }
     let _io = guard(&shared.relay.io);
     if let Ok(mut file) = shared.relay.files.peers() {
         file.peers.retain(|p| p.identity != key);

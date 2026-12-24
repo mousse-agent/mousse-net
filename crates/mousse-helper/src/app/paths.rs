@@ -63,8 +63,8 @@ use mousse_net_core::route_select::{Step, Way};
 use mousse_net_io::discovery::{BrowseSource, CachedBrowse};
 use mousse_net_io::pipe::{AddrPolicy, LocalRoute, RouteKind};
 use mousse_net_io::store::{
-    hex, identity_from_hex, short_id, Approval, ApprovalStore, PeerRecord, PeerStore,
-    APPROVAL_SOURCE_OWNER, APPROVAL_SOURCE_REMOVED,
+    hex, identity_from_hex, short_id, Approval, ApprovalStore, CompletionStore, PeerRecord,
+    PeerStore, APPROVAL_SOURCE_OWNER, APPROVAL_SOURCE_REMOVED,
 };
 use mousse_net_io::{CandidateSource, Connection, NetError, Reached, Search};
 use serde_json::{json, Map, Value};
@@ -774,8 +774,9 @@ fn peers_save_fails_for_tests() -> bool {
 /// `peer.route.remove {identity, destination}`: the owner removes a route
 /// for good. Its approvals and the address go, and a tombstone keeps every
 /// other source (a new manifest, a pairing, the browse, the last working
-/// route) from bringing it back, restarts included. Only setting it again
-/// with `peer.addresses.set` lifts it. `destination` is canonical, as
+/// route) from bringing it back, restarts included. Setting it again with
+/// `peer.addresses.set`, a new pairing that goes over it, or forgetting the
+/// host lifts it. `destination` is canonical, as
 /// `approvals.list` shows it (`"quic"` for direct QUIC).
 pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     let identity = match map
@@ -809,6 +810,10 @@ pub fn remove_route(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) 
     let changed = store.lock().and_then(|held| {
         if !account && !held.load()?.iter().any(|p| p.identity == key) {
             return Ok(false);
+        }
+        // No replay of the pairing that went over it brings it back.
+        for destination in &all {
+            CompletionStore::in_dir(dir).drop_destination(&held, &key, destination)?;
         }
         ApprovalStore::in_dir(dir).update(&held, |list| {
             for destination in &all {

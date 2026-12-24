@@ -191,6 +191,103 @@ fn a_disallowed_relay_is_not_approved_again_by_a_replay() {
 }
 
 // ---------------------------------------------------------------------------
+// A relay the owner turned off, and the next pairing
+
+/// Turn B's relay off at A: the owner removes the route.
+fn turned_off(a: &mut App, host: &RelayHost) {
+    let removed = a.call(
+        "peer.route.remove",
+        json!({"identity": host.b.identity, "destination": host.destination()}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    assert_eq!(marks(a, host), 1, "the removed relay left no mark");
+}
+
+/// How many routes to B are kept as removed at A.
+fn marks(a: &App, host: &RelayHost) -> usize {
+    relay_link::approvals(&a.dir)
+        .iter()
+        .filter(|x| x["identity"] == host.b.identity.as_str() && x["source"] == "removed")
+        .count()
+}
+
+/// A, started again, reaches B through the relay, B's only way.
+fn relay_used_after_a_restart(host: &RelayHost, a_end: &Endpoint, a: App) {
+    drop(a);
+    let mut a = host.joiner(a_end, &[], &[]);
+    let up = relay_link::dial_up(&mut a, &host.b.identity);
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+}
+
+#[test]
+fn a_removed_relay_is_forgotten_with_its_host_and_the_next_pairing_uses_it() {
+    let mut host = RelayHost::start("rc-forgot");
+    let a_end = Endpoint::init("rc-forgot-a");
+    let mut a = host.joiner(&a_end, &[], &[]);
+    let link = host.link();
+    joined_via_relay(&mut a, &host, &link);
+    turned_off(&mut a, &host);
+    // B lets A in no more: A goes on knowing B, and what it turned off.
+    let a_id = a.identity.clone();
+    host_removes(&mut host, &a_id);
+    assert_eq!(marks(&a, &host), 1, "the mark went with B's grant");
+    a.call("peer.forget", json!({"identity": host.b.identity}));
+    assert_eq!(marks(&a, &host), 0, "the mark outlived the host");
+    let link = host.link();
+    joined_via_relay(&mut a, &host, &link);
+    relay_used_after_a_restart(&host, &a_end, a);
+}
+
+#[test]
+fn a_pairing_over_a_removed_relay_uses_it_again() {
+    let mut host = RelayHost::start("rc-again");
+    let a_end = Endpoint::init("rc-again-a");
+    let mut a = host.joiner(&a_end, &[], &[]);
+    let link = host.link();
+    joined_via_relay(&mut a, &host, &link);
+    turned_off(&mut a, &host);
+    let a_id = a.identity.clone();
+    host_removes(&mut host, &a_id);
+    // Paired again while A still knows B.
+    let link = host.link();
+    joined_via_relay(&mut a, &host, &link);
+    assert_eq!(marks(&a, &host), 0, "the pairing left its relay removed");
+    // Removed after the pairing, its record brings it back no more.
+    turned_off(&mut a, &host);
+    let s = relay_link::status(&mut a, &link);
+    assert_eq!(s["done"]["identity"], host.b.identity.as_str(), "{s}");
+    assert_eq!(marks(&a, &host), 1, "a replay brought a removed relay back");
+    a.call(
+        "peer.relay.allow",
+        json!({"identity": host.b.identity, "destination": host.destination()}),
+    );
+    relay_used_after_a_restart(&host, &a_end, a);
+}
+
+#[test]
+fn a_pairing_leaves_the_removed_routes_it_did_not_go_over() {
+    let mut host = RelayHost::start("rc-other");
+    let a_end = Endpoint::init("rc-other-a");
+    let mut a = host.joiner(&a_end, &[], &[]);
+    let link = host.link();
+    joined_via_relay(&mut a, &host, &link);
+    let removed = a.call(
+        "peer.route.remove",
+        json!({"identity": host.b.identity, "destination": "quic"}),
+    );
+    assert!(removed.get("error").is_none(), "{removed}");
+    let a_id = a.identity.clone();
+    host_removes(&mut host, &a_id);
+    let link = host.link();
+    joined_via_relay(&mut a, &host, &link);
+    assert_eq!(
+        marks(&a, &host),
+        1,
+        "the pairing brought another route back"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // H: a removal of the host's grant wins over a join and a failed delete
 
 /// The owner removes the grant A holds for B while A's link join to B has
