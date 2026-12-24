@@ -34,6 +34,8 @@ pub const DEFAULT_SILENCE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_BACKOFF_FIRST: Duration = Duration::from_secs(1);
 /// Default maximum reconnect delay after failure (CONTRACT.md).
 pub const DEFAULT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// How long a stream must have lasted to count as a good one.
+pub const DEFAULT_STEADY_AFTER: Duration = Duration::from_secs(60);
 
 /// One decoded frame from `/v1/account/events`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +162,9 @@ pub struct GroupsStreamConfig {
     pub backoff_first: Duration,
     /// Maximum reconnect delay after repeated failures.
     pub backoff_max: Duration,
+    /// The delay starts anew only after a stream that lasted this long. One
+    /// that opens and ends at once, again and again, is a failure too.
+    pub steady_after: Duration,
 }
 
 impl Default for GroupsStreamConfig {
@@ -168,6 +173,7 @@ impl Default for GroupsStreamConfig {
             silence_timeout: DEFAULT_SILENCE_TIMEOUT,
             backoff_first: DEFAULT_BACKOFF_FIRST,
             backoff_max: DEFAULT_BACKOFF_MAX,
+            steady_after: DEFAULT_STEADY_AFTER,
         }
     }
 }
@@ -444,10 +450,9 @@ async fn run_loop(
                 continue;
             }
             Ok(StreamOpen::Error(resp)) => {
-                let wait = resp
-                    .retry_after
-                    .map(Duration::from_secs)
-                    .unwrap_or_else(|| jittered_delay(backoff, config.backoff_max));
+                // What the server asks for makes the wait longer, never shorter.
+                let asked = Duration::from_secs(resp.retry_after.unwrap_or(0));
+                let wait = jittered_delay(backoff, config.backoff_max).max(asked);
                 backoff = next_backoff(backoff, config.backoff_max);
                 set_state(&gate, &mut last_state, GroupsStreamState::Disconnected);
                 tokio::select! {
@@ -477,26 +482,28 @@ async fn run_loop(
         };
 
         rejected_token = None;
+        let opened_at = tokio::time::Instant::now();
         let mut saw_groups = false;
         let mut got_end_unauthorized = false;
 
         loop {
+            // Pings do not make up for a first number that never comes.
+            let silence = if saw_groups {
+                config.silence_timeout
+            } else {
+                config.silence_timeout.saturating_sub(opened_at.elapsed())
+            };
             let next = tokio::select! {
                 _ = stop_rx.changed() => { gate.deactivate(); return; }
                 _ = link_rx.changed() => {
                     if !plus.holds(binding) { gate.deactivate(); return; }
                     continue;
                 }
-                r = tokio::time::timeout(config.silence_timeout, read_frame(&mut stream)) => r,
+                r = tokio::time::timeout(silence, read_frame(&mut stream)) => r,
             };
             match next {
                 Ok(Ok(Some(AccountEvent::Groups { seq }))) => {
-                    if !saw_groups {
-                        saw_groups = true;
-                        // Reset backoff only once a stream actually worked.
-                        backoff = config.backoff_first;
-                        renewed_after_end = false;
-                    }
+                    saw_groups = true;
                     last_state = Some(GroupsStreamState::Connected);
                     if !gate.emit(GroupsStreamEvent {
                         state: GroupsStreamState::Connected,
@@ -521,6 +528,10 @@ async fn run_loop(
         if !gate.is_open() {
             gate.deactivate();
             return;
+        }
+        if saw_groups && opened_at.elapsed() >= config.steady_after {
+            backoff = config.backoff_first;
+            renewed_after_end = false;
         }
         if got_end_unauthorized && !renewed_after_end {
             // Token may have naturally expired: renew once immediately. If the
