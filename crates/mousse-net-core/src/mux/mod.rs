@@ -21,6 +21,7 @@ pub use frame::{
 };
 pub use liveness::{LivenessFailure, Probe};
 
+use frame::encode_data;
 use liveness::{Action, Liveness, Queued, Step, Waits};
 
 use crate::limits::Limits;
@@ -949,7 +950,7 @@ impl Mux {
         let (frame, call) = match self.control.pop_front() {
             Some(frame) => {
                 let open = matches!(frame, Frame::Open { .. });
-                Some((frame, open))
+                Some((Outgoing::Frame(frame), open))
             }
             None => self
                 .next_stream_frame(PriorityClass::Interactive, now)
@@ -960,20 +961,20 @@ impl Mux {
                     }
                     self.pending_ping
                         .take()
-                        .map(|opaque| (Frame::Ping { opaque }, false))
+                        .map(|opaque| (Outgoing::Frame(Frame::Ping { opaque }), false))
                 }),
         }?;
         if call {
-            if let Some(s) = frame_stream(&frame).and_then(|id| self.streams.get_mut(&id.0)) {
+            if let Some(s) = frame.stream().and_then(|id| self.streams.get_mut(&id.0)) {
                 s.awaiting_since.get_or_insert(now);
             }
             // A send step never fails; only a timer does.
             let _ = self.liveness_step(Step::SentCall(now));
         }
-        if matches!(frame, Frame::GoAway { .. }) {
+        if matches!(frame, Outgoing::Frame(Frame::GoAway { .. })) {
             self.goaway_sent = true;
         }
-        if let Frame::Ping { opaque } = frame {
+        if let Outgoing::Frame(Frame::Ping { opaque }) = frame {
             self.outstanding_ping = Some((opaque, now));
             if let Some(wait) = self.wake_probe_ms.take() {
                 self.wake_probe_sent = true;
@@ -993,10 +994,13 @@ impl Mux {
             }
         }
         self.last_sent = now;
-        Some(frame.encode())
+        Some(match frame {
+            Outgoing::Frame(frame) => frame.encode(),
+            Outgoing::Data { encoded, .. } => encoded,
+        })
     }
 
-    fn next_stream_frame(&mut self, class: PriorityClass, now: Millis) -> Option<(Frame, bool)> {
+    fn next_stream_frame(&mut self, class: PriorityClass, now: Millis) -> Option<(Outgoing, bool)> {
         let slot = class as usize;
         let after = self.cursor[slot];
         let pick = self
@@ -1028,16 +1032,19 @@ impl Mux {
             // a small first frame doesn't shift every credit batch.
             s.chunk_remaining = chunk - n;
             self.last_data_sent = Some(now);
-            let payload: Vec<u8> = s.out.drain(..n).collect();
+            let (front, back) = s.out.as_slices();
+            let in_front = n.min(front.len());
+            let encoded = encode_data(stream, &[&front[..in_front], &back[..n - in_front]]);
+            s.out.drain(..n);
             s.send_credit -= n as u64;
             s.unreturned += n as u64;
-            return Some((Frame::Data { stream, payload }, call));
+            return Some((Outgoing::Data { stream, encoded }, call));
         }
         s.fin_sent = true;
         if s.done() {
             self.retire(stream);
         }
-        Some((Frame::Fin { stream }, call))
+        Some((Outgoing::Frame(Frame::Fin { stream }), call))
     }
 
     /// Ask the peer for a fresh `PONG` once queued writes have drained.
@@ -1153,13 +1160,24 @@ impl Mux {
     }
 }
 
-/// The stream an `OPEN`, data or `FIN` frame is on.
-fn frame_stream(frame: &Frame) -> Option<StreamId> {
-    match frame {
-        Frame::Open { stream, .. } | Frame::Data { stream, .. } | Frame::Fin { stream } => {
-            Some(*stream)
+/// A frame on its way to the writer.
+enum Outgoing {
+    Frame(Frame),
+    /// A `DATA` frame, encoded straight from the stream's queue.
+    Data {
+        stream: StreamId,
+        encoded: Vec<u8>,
+    },
+}
+
+impl Outgoing {
+    /// The stream an `OPEN`, data or `FIN` frame is on.
+    fn stream(&self) -> Option<StreamId> {
+        match self {
+            Outgoing::Data { stream, .. }
+            | Outgoing::Frame(Frame::Open { stream, .. } | Frame::Fin { stream }) => Some(*stream),
+            Outgoing::Frame(_) => None,
         }
-        _ => None,
     }
 }
 
@@ -1765,5 +1783,37 @@ mod tests {
                 bytes: b"hello".to_vec()
             }
         );
+    }
+
+    /// The send queue is a ring: a chunk that runs over its end goes out as
+    /// one frame with the bytes in order.
+    #[test]
+    fn a_chunk_that_wraps_in_the_queue_keeps_its_order() {
+        let (mut c, _) = pair();
+        let id = c.open_stream(PriorityClass::Bulk, "file").unwrap();
+        c.poll_transmit(Millis(0)).unwrap();
+        let (mut sent, mut received) = (Vec::new(), Vec::new());
+        let mut wrapped = false;
+        for round in 0..40u32 {
+            let part: Vec<u8> = (0..700).map(|i| (round * 700 + i) as u8 ^ 0x5a).collect();
+            c.send(id, &part).unwrap();
+            sent.extend(part);
+            // Send a little less than was queued, so the queue never empties.
+            c.send_chunk = 690;
+            let split = c.streams[&id.0].out.as_slices().0.len() < c.send_chunk;
+            let bytes = c.poll_transmit(Millis(u64::from(round) + 1)).unwrap();
+            let (frame, used) = decode_frame(&bytes).unwrap().unwrap();
+            assert_eq!(used, bytes.len());
+            assert_eq!(frame.encode(), bytes);
+            let Frame::Data { stream, payload } = frame else {
+                panic!("expected data")
+            };
+            assert_eq!(stream, id);
+            wrapped |= split;
+            received.extend(payload);
+        }
+        assert!(wrapped);
+        assert_eq!(received, sent[..received.len()]);
+        assert_eq!(received.len() + c.queued(id).unwrap(), sent.len());
     }
 }

@@ -216,11 +216,11 @@ impl Frame {
 
     /// Append the encoded frame to `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
-        let (kind, payload): (u8, Vec<u8>) = match self {
-            Frame::Data { payload, .. } => (frame_type::DATA, payload.clone()),
+        let (kind, payload): (u8, &[u8]) = match self {
+            Frame::Data { payload, .. } => (frame_type::DATA, payload),
             Frame::Open { class, label, .. } => (
                 frame_type::OPEN,
-                cbor::encode(&Value::Map(vec![
+                &cbor::encode(&Value::Map(vec![
                     (1, Value::Uint(*class as u64)),
                     (2, Value::Text(label.clone())),
                 ])),
@@ -228,21 +228,18 @@ impl Frame {
             Frame::Credit {
                 returned, granted, ..
             } => {
-                let mut payload = returned.to_be_bytes().to_vec();
-                payload.extend_from_slice(&granted.to_be_bytes());
-                (frame_type::CREDIT, payload)
+                let [a, b, c, d] = returned.to_be_bytes();
+                let [e, f, g, h] = granted.to_be_bytes();
+                (frame_type::CREDIT, &[a, b, c, d, e, f, g, h])
             }
-            Frame::Fin { .. } => (frame_type::FIN, Vec::new()),
-            Frame::Reset { code, .. } => (frame_type::RESET, code.as_u16().to_be_bytes().to_vec()),
-            Frame::Ping { opaque } => (frame_type::PING, opaque.to_vec()),
-            Frame::Pong { opaque } => (frame_type::PONG, opaque.to_vec()),
-            Frame::Control { payload } => (frame_type::CONTROL, payload.clone()),
-            Frame::GoAway { code } => (frame_type::GOAWAY, code.as_u16().to_be_bytes().to_vec()),
+            Frame::Fin { .. } => (frame_type::FIN, &[]),
+            Frame::Reset { code, .. } => (frame_type::RESET, &code.as_u16().to_be_bytes()),
+            Frame::Ping { opaque } => (frame_type::PING, opaque),
+            Frame::Pong { opaque } => (frame_type::PONG, opaque),
+            Frame::Control { payload } => (frame_type::CONTROL, payload),
+            Frame::GoAway { code } => (frame_type::GOAWAY, &code.as_u16().to_be_bytes()),
         };
-        out.extend_from_slice(&self.stream().0.to_be_bytes());
-        out.push(kind);
-        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        out.extend_from_slice(&payload);
+        encode_parts(self.stream(), kind, &[payload], out);
     }
 
     /// The encoded frame.
@@ -250,6 +247,25 @@ impl Frame {
         let mut out = Vec::new();
         self.encode_into(&mut out);
         out
+    }
+}
+
+/// An encoded `DATA` frame whose payload is `parts`, one after the other:
+/// what [`Frame::Data`] encodes to, without joining them first.
+pub(super) fn encode_data(stream: StreamId, parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_parts(stream, frame_type::DATA, parts, &mut out);
+    out
+}
+
+fn encode_parts(stream: StreamId, kind: u8, parts: &[&[u8]], out: &mut Vec<u8>) {
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    out.reserve(HEADER_LEN + len);
+    out.extend_from_slice(&stream.0.to_be_bytes());
+    out.push(kind);
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    for part in parts {
+        out.extend_from_slice(part);
     }
 }
 
