@@ -1048,7 +1048,8 @@ fn an_unacknowledged_completion_record_goes_after_its_time() {
 
 /// The helper speaks 1.2 only: an app below it is `unsupported_proto`.
 /// What 1.2 has is baseline, so `features` lists only what depends on how
-/// this helper runs: nothing for a plain one.
+/// this helper runs, and what came after 1.2: a plain one tells of the
+/// account's Groups (`plus-groups`).
 #[test]
 fn the_helper_speaks_1_2_and_refuses_1_1_and_1_0() {
     let end = Endpoint::init("lk-proto");
@@ -1059,7 +1060,7 @@ fn the_helper_speaks_1_2_and_refuses_1_1_and_1_0() {
     }
     let hello = app.call("hello", json!({"proto": [1, 2]}));
     assert_eq!(hello["proto"], json!([1, 2]));
-    assert_eq!(hello["features"], json!([]), "{hello}");
+    assert_eq!(hello["features"], json!(["plus-groups"]), "{hello}");
 }
 
 #[test]
