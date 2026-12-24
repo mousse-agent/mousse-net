@@ -1287,14 +1287,16 @@ pub(crate) fn spawn<P: Pipe>(
     };
     let now = start.clock.mono();
     let core_limits = mux_limits(&start.limits, &start.streams);
-    let budgets = start
-        .streams
-        .places_per_room()
-        .map(|places| places as u64 * u64::from(INITIAL_CREDIT));
+    let places = start.streams.places_per_room().map(|places| places as u64);
     let mut mux = if cfg!(mousse_control = "no-stream-cap") {
-        Mux::with_receive_budget(start.side, now, &core_limits, budgets.into_iter().sum())
+        Mux::with_receive_budget(
+            start.side,
+            now,
+            &core_limits,
+            places.into_iter().sum::<u64>() * u64::from(INITIAL_CREDIT),
+        )
     } else {
-        Mux::with_room_receive_budgets(start.side, now, &core_limits, budgets)
+        Mux::with_room_receive_budgets(start.side, now, &core_limits, places)
     };
     if start.probe.is_some() {
         mux.set_pong_wait_ms(quic_pong_wait_ms(&start.limits));
@@ -3315,8 +3317,10 @@ mod tests {
         );
     }
 
+    /// Grown App streams take neither the other rooms' places nor App's own:
+    /// all 32 open, and only the next one is refused.
     #[tokio::test]
-    async fn grown_app_streams_leave_credit_for_all_other_rooms() {
+    async fn grown_app_streams_leave_every_place_open() {
         let admission = StreamAdmission::new(&Limits::DEFAULT);
         let (conn, mut peer, _valve, _clock) = connected_with(3_600, admission.clone()).await;
         for _ in 0..14 {
@@ -3382,6 +3386,13 @@ mod tests {
                 .unwrap();
             assert_eq!(incoming.label(), label);
         }
+        for _ in app.len()..32 {
+            peer.mux
+                .open_stream(PriorityClass::Interactive, "mousse.rpc")
+                .unwrap();
+            peer.flush().await;
+            app.push(within("App place", conn.accept_stream()).await.unwrap());
+        }
         let extra = peer
             .mux
             .open_stream(PriorityClass::Bulk, "mousse.blob")
@@ -3389,7 +3400,7 @@ mod tests {
         peer.flush().await;
         assert!(
             within(
-                "App receive budget refusal",
+                "App place refusal",
                 peer.read_until(|f| matches!(
                     f, Frame::Reset { stream, code: ErrorCode::RefusedStream } if *stream == extra
                 ))
