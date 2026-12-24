@@ -497,6 +497,40 @@ pub enum RelayCommand {
     Release(Vec<[u8; 16]>),
 }
 
+/// How often `plus.relay` is sent while nothing but its countdown moves,
+/// so the time left the app shows is at most this old.
+const COUNTDOWN_EVERY_MS: u64 = 60_000;
+
+/// Decides which checks tell the app. The driver checks its blocks every
+/// `MOUSSE_NET_PLUS_NOT_BEFORE_RETRY_MS`; a view that differs from the last
+/// one sent only in `lasts_secs`, which counts down by itself, waits for
+/// [`COUNTDOWN_EVERY_MS`]. Anything else goes out at the check that saw it.
+#[derive(Default)]
+struct Shown {
+    /// The last view sent, without its countdown, and when.
+    last: Option<(Json, u64)>,
+}
+
+impl Shown {
+    /// Whether to send `view` (the `plus.relay` event) at `now_ms`; if so
+    /// it counts as sent.
+    fn due(&mut self, view: &Json, now_ms: u64) -> bool {
+        let mut still = view.clone();
+        for class in [Class::Interactive, Class::Bulk] {
+            if let Some(c) = still.get_mut(class.name()).and_then(Json::as_object_mut) {
+                c.remove("lasts_secs");
+            }
+        }
+        if let Some((last, at)) = &self.last {
+            if *last == still && now_ms.saturating_sub(*at) < COUNTDOWN_EVERY_MS {
+                return false;
+            }
+        }
+        self.last = Some((still, now_ms));
+        true
+    }
+}
+
 /// The relay registration a driver funds.
 #[derive(Clone, Copy, Debug)]
 pub struct Registration {
@@ -581,6 +615,7 @@ pub async fn run_funded(
     let (got, mut blocks) = mpsc::unbounded_channel::<(Class, Result<Block, Failure>)>();
     let mut tick = tokio::time::interval(ms(helper().plus_not_before_retry_ms()));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut shown = Shown::default();
     let settings = super::settings();
     let mut backoff = [Backoff::new(&settings), Backoff::new(&settings)];
     actions.extend(
@@ -671,12 +706,16 @@ pub async fn run_funded(
             },
             _ = tick.tick() => {
                 actions = book.tick(clock.mono().ms(), clock.now().secs());
-                let _ = events.send(json!({
+                let view = json!({
                     "ev": "plus.relay",
                     "relay": mousse_net_io::store::hex(&reg.relay_id),
                     "interactive": book.view(Class::Interactive, clock.now().secs()),
                     "bulk": book.view(Class::Bulk, clock.now().secs()),
-                }));
+                });
+                // Every event wakes the app, so an idle relay sends few.
+                if shown.due(&view, clock.mono().ms()) {
+                    let _ = events.send(view);
+                }
             }
             () = plus.link_ended(gen) => {
                 let _ = commands.send(RelayCommand::Release(book.held_ids()));
@@ -857,6 +896,36 @@ mod tests {
         // Its use still counts: spent, the pending one takes over.
         b.on_status(&[status(Class::Interactive, 1, 1000, 1000, 2)], 30_000);
         assert_eq!(b.held_ids(), vec![[2; 16]]);
+    }
+
+    /// The app hears of a change at the next check, and of a countdown that
+    /// runs by itself once a minute, not at every check.
+    #[test]
+    fn an_idle_relay_tells_the_app_once_a_minute_and_a_change_at_once() {
+        let mut b = Book::with(50, 5_000, 1_000);
+        b.on_block(block(Class::Interactive, 1, 1_000, 10_000), 0);
+        b.on_block(block(Class::Bulk, 2, 1_000, 10_000), 0);
+        let mut shown = Shown::default();
+        let view = |b: &Book, secs: u64| {
+            json!({
+                "ev": "plus.relay",
+                "interactive": b.view(Class::Interactive, secs),
+                "bulk": b.view(Class::Bulk, secs),
+            })
+        };
+        assert_ne!(view(&b, 0), view(&b, 1), "the countdown moves");
+        let sent: Vec<u64> = (0..180)
+            .filter(|s| shown.due(&view(&b, *s), s * 1_000))
+            .collect();
+        assert_eq!(sent, [0, 60, 120]);
+        // Bytes used, then a failed refill: each at the next check.
+        b.on_status(&[status(Class::Bulk, 2, 10, 1_000, 1)], 180_000);
+        assert!(shown.due(&view(&b, 180), 180_000));
+        assert!(!shown.due(&view(&b, 181), 181_000));
+        b.request_failed(Class::Interactive, "allowance_used");
+        assert!(shown.due(&view(&b, 182), 182_000));
+        // The blocks expire: unfunded.
+        assert!(shown.due(&view(&b, 10_000), 183_000));
     }
 
     #[test]
