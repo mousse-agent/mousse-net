@@ -27,6 +27,7 @@
 //!   if not connected (app came to the front, or network returned; also clears
 //!   `unsupported`). Notifications arrive as `{"ev": "plus.groups", "state":
 //!   "connecting"|"connected"|"disconnected"|"unsupported"|"stopped", "seq"?: n}`.
+//!   Advertised in the hello reply's `features` as `plus-groups`.
 //! - `plus.spaces {route, body}` → `{status, body}`: `body` (standard
 //!   base64 of a CBOR request, at most 16384 bytes decoded) posted to
 //!   Plus's `/v1/spaces/<route>` (`route`: `group`, `status`, `list`,
