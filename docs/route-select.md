@@ -47,7 +47,9 @@ route to find public addresses; add a relay route too".
 ## The loop
 
 - No path: dial the due ways in cost order. The host's own routes go as
-  one search (cheapest class first), then the relay.
+  one search (cheapest class first), then the relay. When only the LAN is
+  searched and nothing has come of it after half a second, the relay is
+  dialled beside it, and the first to reach the computer is used.
 - A path up: try the cheaper ways as they come due. A path found is proven
   (its authenticated `HELLO` completed; the phone also waits out a short probation),
   then announced (`path.reopen`); the old path closes only once the app
