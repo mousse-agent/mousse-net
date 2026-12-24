@@ -8,7 +8,9 @@
 //!   exists or the owner added `quic://` (unless the owner removed it).
 //!   Each way's cost and health live in a [`Selector`] per host.
 //! - **Dialling** ([`super::paths::reach`]): the host's own routes as one
-//!   search, which dials them in cost order, then the relay. A way that
+//!   search, which dials them in cost order, then the relay. A search of
+//!   the LAN alone gets a head start and then the relay beside it
+//!   ([`super::race`]). A way that
 //!   failed is skipped until its backoff ends, unless nothing else is due.
 //! - **Climbing** ([`climb`]): while a host's path is not on its cheapest
 //!   way, one loop per host tries the cheaper ways as they come due. A

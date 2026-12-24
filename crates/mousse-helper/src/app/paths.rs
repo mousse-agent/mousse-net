@@ -53,6 +53,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -70,6 +71,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use super::race::{Dial, Lost, Miss};
 use super::{error, Shared};
 use crate::applog;
 
@@ -439,7 +441,13 @@ pub(super) fn with_browse(
         .collect();
     let (browse, policy) = (browse.clone(), policy.clone());
     search.later = Some(Box::pin(async move {
-        match browse.addresses().await {
+        // On its own once it began: a dial the relay ended first leaves what
+        // the browse finds to the next search.
+        let found = tokio::spawn(async move { browse.addresses().await });
+        match found
+            .await
+            .unwrap_or_else(|e| Err(NetError::Refused(e.to_string())))
+        {
             Ok(found) => found
                 .into_iter()
                 .map(LocalRoute::tcp)
@@ -601,7 +609,8 @@ pub(super) fn current_outbound(shared: &Shared, pin: &IdentityPublicKey) -> Opti
 
 /// Reach `record`'s host on its ways in cost order
 /// ([`super::select`]): its own routes as one search (which dials them
-/// cheapest class first), then its relay routes, then once more after its
+/// cheapest class first), then its relay routes, or beside a search of the
+/// LAN alone that is late ([`super::race`]), then once more after its
 /// directory slot was read (a moved relay, Phase 4 §B.12). Ways backing
 /// off after a failure are skipped while another is due. A refusal by the
 /// host itself ends it. While the relay is tried, a LAN that failed just
@@ -634,7 +643,7 @@ async fn reach_automatic(
 ) -> Result<(Connection, Via), NetError> {
     let mut read_slot = false;
     // The host's LAN routes were tried in this dial and none answered.
-    let mut lan_silent = false;
+    let lan_silent = AtomicBool::new(false);
     loop {
         let local = local_search(shared, record, &pin);
         let lan = super::select::lan_routes(shared, &local);
@@ -663,57 +672,52 @@ async fn reach_automatic(
             });
         };
         let direct: Vec<Way> = order.iter().copied().filter(|w| *w != Way::Relay).collect();
-        let mut local =
-            (!direct.is_empty() && !read_slot).then(|| super::select::only(shared, local, &direct));
-        let mut last = None;
-        // For this recovery only, keep the proven relay ahead of rediscovery.
-        // Once up, the selector can still move to a cheaper direct route.
-        let relay_first = relay_first && !read_slot;
-        for try_relay in [relay_first, !relay_first] {
-            if try_relay {
-                if !order.contains(&Way::Relay) {
-                    continue;
-                }
-                let relayed = async {
-                    let (conn, route) = super::relay::reach(shared, &pin).await?;
-                    Ok((conn, Via::Relay(Box::new(route))))
-                };
-                let reached = if lan_silent && !lan.is_empty() {
-                    tokio::select! {
-                        reached = relayed => reached,
-                        reached = lan_returns(shared, pin, lan.clone(), routes_gen) => reached,
-                    }
-                } else {
-                    relayed.await
-                };
-                match reached {
-                    Ok(found) => return Ok(found),
-                    Err(e) if super::relay::host_refused(&e) => return Err(e),
-                    Err(e) => {
-                        failed(&[Way::Relay]);
-                        last = Some(e);
-                    }
-                }
-            } else if let Some(search) = local.take() {
-                match shared.caller.search(search, pin).await {
-                    Ok((conn, used)) => return Ok((conn, Via::Local(used))),
-                    // The host's own answer ends the dial; a refusal of the
-                    // direct ways only (`ROUTE_NOT_ALLOWED`) leaves the relay.
-                    Err(e @ (NetError::Closed(_) | NetError::Version { .. }))
-                        if !mousse_net_io::caller::route_refused(&e) =>
-                    {
-                        return Err(e)
-                    }
-                    Err(e) => {
-                        failed(&direct);
-                        lan_silent =
-                            direct.contains(&Way::Lan) && !mousse_net_io::caller::route_refused(&e);
-                        last = Some(e);
-                    }
-                }
+        // The relay is dialled beside a search of the LAN alone, once that is
+        // late: the host's other routes start later than that by design, and a
+        // host that still has a path is in no hurry. A recovery through a
+        // proven relay dials it at once, and the search beside it.
+        let lan_only = direct == [Way::Lan] && lan.len() == local.candidates.len();
+        let head = if relay_first && !read_slot {
+            Some(Duration::ZERO)
+        } else {
+            (lan_only && current_outbound(shared, &pin).is_none())
+                .then_some(super::race::RELAY_HEAD_START)
+        };
+        let search = (!direct.is_empty() && !read_slot).then(|| {
+            let search = super::select::only(shared, local, &direct);
+            Box::pin(async move {
+                let (conn, used) = shared.caller.search(search, pin).await?;
+                Ok((conn, Via::Local(used)))
+            }) as Dial<_>
+        });
+        let relay = order.contains(&Way::Relay).then(|| {
+            Box::pin(async {
+                let (conn, route) = super::relay::reach(shared, &pin).await?;
+                Ok((conn, Via::Relay(Box::new(route))))
+            }) as Dial<_>
+        });
+        let again = || -> Dial<_> {
+            if !lan_silent.load(Ordering::Relaxed) || lan.is_empty() {
+                return Box::pin(std::future::pending());
             }
-        }
-        let first = last.unwrap_or_else(|| NetError::Refused("no route to try".into()));
+            Box::pin(lan_returns(shared, pin, lan.clone(), routes_gen))
+        };
+        let missed = |miss| match miss {
+            Miss::Search { silent } => {
+                failed(&direct);
+                lan_silent.store(silent && direct.contains(&Way::Lan), Ordering::Relaxed);
+            }
+            // Counted as a miss, so the climb goes on to direct QUIC at once
+            // and searches again after the first wait.
+            Miss::Overtaken if lan_only => failed(&direct),
+            Miss::Overtaken => {}
+            Miss::Relay => failed(&[Way::Relay]),
+        };
+        let first = match super::race::race(head, search, relay, again, missed).await {
+            Ok(found) => return Ok(found),
+            Err(Lost::Refused(e)) => return Err(e),
+            Err(Lost::Unreached(e)) => e,
+        };
         // Every way failed: the host's directory slot may hold a newer
         // manifest (a rotated handle or a moved relay, Phase 4 §B.12).
         if read_slot || !super::relay::hosted::from_slot(shared, &pin).await {

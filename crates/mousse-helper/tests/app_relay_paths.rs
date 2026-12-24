@@ -830,6 +830,38 @@ fn a_silent_relay_does_not_hold_back_a_working_direct_route() {
     assert!(fx.b.events("conn.down").is_empty());
 }
 
+/// A LAN route that takes many seconds to answer holds the relay back for
+/// its head start only.
+#[test]
+fn a_late_lan_search_does_not_hold_back_the_relay() {
+    let fx = setup_case(
+        "rf12",
+        Case {
+            delay: Duration::from_secs(5),
+            b_env: vec![("DIAL_TIMEOUT_MS", "30000")],
+            ..Case::default()
+        },
+    );
+    let began = Instant::now();
+    let first = nth_up(&fx.b, 0);
+    assert_eq!(first["route"]["kind"], "relay", "{first}");
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "on the relay after {:?}",
+        began.elapsed()
+    );
+}
+
+/// A host's other routes start later than the LAN's by design: one of them
+/// that is slower than the relay's head start is still the path that comes
+/// up first.
+#[test]
+fn a_slow_tailnet_route_still_comes_before_the_relay() {
+    let fx = setup("rf13", Duration::from_millis(400), Some("tailnet"));
+    let first = nth_up(&fx.b, 0);
+    assert_eq!(first["route"]["class"], "tailnet", "{first}");
+}
+
 /// The LAN is away when B dials, and B is trying it again while the relay
 /// holds its circuit without an answer.
 fn away_behind_a_silent_relay(tag: &str, b_env: &[(&'static str, &'static str)]) -> Fx {

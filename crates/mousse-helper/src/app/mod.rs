@@ -41,6 +41,7 @@ mod pairing;
 mod path_choice;
 mod paths;
 mod quic;
+mod race;
 mod refusals;
 mod relay;
 mod relay_store;
