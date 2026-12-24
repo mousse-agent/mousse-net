@@ -27,6 +27,9 @@
 // Only `private` (the Windows security calls) may use unsafe code.
 #![deny(unsafe_code)]
 
+// Refuses must-fail controls that `build.rs` did not set.
+include!(concat!(env!("OUT_DIR"), "/control_guard.rs"));
+
 pub mod admission;
 pub mod caller;
 pub mod certs;

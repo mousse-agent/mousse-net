@@ -181,7 +181,7 @@ mousse-check phase0 --only phase0.thin-slice-loopback
 Each control is a compile-time cfg and only builds with debug assertions:
 
 ```
-RUSTFLAGS='--cfg mousse_control="skip-pin-check"' cargo test -p mousse-helper --features test-in-person --test loopback --no-fail-fast
+MOUSSE_CONTROL=skip-pin-check cargo test -p mousse-helper --features test-in-person --test loopback --no-fail-fast
 ```
 
 | Control | Breaks | Tests that fail (of 10) |
@@ -191,7 +191,7 @@ RUSTFLAGS='--cfg mousse_control="skip-pin-check"' cargo test -p mousse-helper --
 | `shared-endpoint-state` | every endpoint on the machine uses one key and one grant table | 3 or more (5 in the last run: endpoints of tests running at the same time collide) |
 | `allow-break-env` | lets `serve` read `MOUSSE_HELPER_BREAK` (cross-machine control) | none on its own |
 
-Use a separate `CARGO_TARGET_DIR` for control builds.
+Give builds that run at the same time a `CARGO_TARGET_DIR` each.
 
 ## Across machines: the PC dials the Mac over the LAN
 

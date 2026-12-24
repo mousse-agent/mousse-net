@@ -2,6 +2,9 @@
 //! command line. Pair in person, list and remove grants, and open terminals.
 #![forbid(unsafe_code)]
 
+// Refuses must-fail controls that `build.rs` did not set.
+include!(concat!(env!("OUT_DIR"), "/control_guard.rs"));
+
 #[cfg(all(
     not(debug_assertions),
     any(

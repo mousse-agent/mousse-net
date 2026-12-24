@@ -11,6 +11,9 @@ use mousse_relay::server::{self, ServerConfig};
 use mousse_relay::state::{hex, unhex32, StateDir};
 use mousse_relay::{limits, os_rng};
 
+// Refuses must-fail controls that `build.rs` did not set.
+include!(concat!(env!("OUT_DIR"), "/control_guard.rs"));
+
 #[derive(Parser)]
 #[command(name = "mousse-relay", version, about = "Mousse relay")]
 struct Cli {

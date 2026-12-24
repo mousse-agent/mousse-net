@@ -593,7 +593,7 @@ fn cmd_control_env(kit: &Kit, a: &Args) -> Result<ExitCode, String> {
     }
     println!(
         "{}",
-        serde_json::to_string(&k.env).map_err(|e| e.to_string())?
+        serde_json::to_string(&mousse_check::runner::control_env(k)).map_err(|e| e.to_string())?
     );
     Ok(ExitCode::SUCCESS)
 }

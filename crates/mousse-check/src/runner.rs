@@ -426,9 +426,49 @@ pub fn command_for(
     let cmd = crate::manifest::effective_command(local, control);
     let mut env = local.env.clone();
     if let Some(k) = control {
-        env.extend(k.env.iter().map(|(a, b)| (a.clone(), b.clone())));
+        env.extend(control_env(k));
     }
     (cmd, env)
+}
+
+/// Builds our crates with a must-fail control (`crates/control_build.rs`).
+const CONTROL_ENV: &str = "MOUSSE_CONTROL";
+
+/// What a control adds to the environment. `RUSTFLAGS = '--cfg
+/// mousse_control="<name>"'` becomes `MOUSSE_CONTROL`: the same build,
+/// without compiling every outside library again.
+pub fn control_env(control: &Control) -> BTreeMap<String, String> {
+    let mut env = control.env.clone();
+    let name = env
+        .get("RUSTFLAGS")
+        .and_then(|f| f.strip_prefix("--cfg mousse_control=\"")?.strip_suffix('"'))
+        .filter(|name| !name.contains('"'))
+        .map(str::to_owned);
+    if let Some(name) = name {
+        env.remove("RUSTFLAGS");
+        env.insert(CONTROL_ENV.into(), name);
+    }
+    env
+}
+
+/// Whether another build may have replaced this control's test programs
+/// while they ran: every control builds to the same files, and cargo then
+/// has something to compile again.
+pub fn replaced_during_run(
+    cmd: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+    vars: &Vars<'_>,
+    timeout: Duration,
+) -> bool {
+    if !env.contains_key(CONTROL_ENV) || !cmd.starts_with(&["cargo".into(), "test".into()]) {
+        return false;
+    }
+    let mut again = cmd.to_vec();
+    again.insert(2, "--no-run".into());
+    let log = vars.out.join("rebuild.log");
+    let out = execute(&again, env, cwd, vars, timeout, &log);
+    out.exit != Some(0) || out.text.contains(" Compiling ")
 }
 
 /// Run a command with a timeout, capturing output into `log`.
@@ -452,7 +492,9 @@ pub fn execute(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("MOUSSE_BUILD_ID", vars.build);
+        .env("MOUSSE_BUILD_ID", vars.build)
+        // Only the manifest turns a control on.
+        .env_remove(CONTROL_ENV);
     if let Some(case) = vars.case {
         command.env("MOUSSE_CHECK_CASE", case);
     }
@@ -609,6 +651,20 @@ min_tests = 3
             text: text.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_control_in_rustflags_becomes_the_control_variable() {
+        let env = |flags: &str| {
+            let text = format!("name = \"x\"\nbreaks = \"b\"\nenv = {{ RUSTFLAGS = '{flags}' }}");
+            let (key, value) = control_env(&toml::from_str(&text).unwrap())
+                .pop_first()
+                .unwrap();
+            format!("{key} {value}")
+        };
+        assert_eq!(env(r#"--cfg mousse_control="a""#), "MOUSSE_CONTROL a");
+        let more = r#"--cfg mousse_control="a" --cfg y="b""#;
+        assert_eq!(env(more), format!("RUSTFLAGS {more}"));
     }
 
     #[test]
