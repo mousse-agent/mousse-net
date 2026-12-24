@@ -10,6 +10,7 @@ pub mod account;
 #[cfg(feature = "account-access")]
 pub mod account_client;
 pub mod client;
+pub mod events;
 pub mod http;
 pub mod link_return;
 pub mod proto;
@@ -25,6 +26,9 @@ use std::time::Duration;
 pub use client::{
     Backoff, Failure, Hosting, KeyLoad, Plus, PlusKeyStore, PlusState, Returned, StoredLink,
     PLUS_FILE,
+};
+pub use events::{
+    AccountEvent, GroupsEvents, GroupsStreamConfig, GroupsStreamEvent, GroupsStreamState,
 };
 pub use http::Replay;
 pub use mousse_net_io::pipe::{ResolveFuture, Resolver};

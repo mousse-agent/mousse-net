@@ -1543,6 +1543,9 @@ impl Shared {
         if self.info.front.is_some() {
             features.push(FRONT);
         }
+        // Account Groups push stream (`plus.groups` notifications and
+        // `plus.groups.nudge`). Older helpers omit this feature.
+        features.push("plus-groups");
         // Account trust (docs/account-trust-design.md §8.2), when on.
         if let Some(account) = self.engine.account() {
             features.push("account-access");

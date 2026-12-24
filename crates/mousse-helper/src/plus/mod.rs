@@ -2,6 +2,7 @@
 //! path to Plus. The app reaches it through the app channel (`plus.*`).
 
 pub mod account;
+pub mod groups;
 pub mod keys;
 pub mod lease;
 pub mod shared_allow;

@@ -414,13 +414,13 @@ pub enum Hosting {
 }
 
 #[derive(Clone)]
-struct Linked {
+pub(crate) struct Linked {
     endpoint: [u8; 16],
     refresh: Arc<tokio::sync::Mutex<Refresh>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Binding {
+pub(crate) struct Binding {
     gen: u64,
     endpoint: [u8; 16],
 }
@@ -467,13 +467,14 @@ pub trait PlusKeyStore: Send + Sync {
 /// One endpoint's Plus client.
 pub struct Plus {
     dir: PathBuf,
-    transport: Transport,
+    pub(crate) transport: Transport,
     clock: Arc<dyn Clock>,
     keys: Box<dyn PlusKeyStore>,
     key: Mutex<Option<Arc<dyn PlusSigner>>>,
     settings: Settings,
     log: Log,
     link: watch::Sender<Link>,
+    link_watch: watch::Sender<Option<u64>>,
     cleanup: Mutex<Option<tokio::task::AbortHandle>>,
     file: Mutex<()>,
     events: mpsc::UnboundedSender<Json>,
@@ -606,6 +607,7 @@ impl Plus {
                 gen: 0,
                 state: LinkState::SignedOut,
             }),
+            link_watch: watch::Sender::new(None),
             cleanup: Mutex::default(),
             file: Mutex::new(()),
             events,
@@ -628,6 +630,7 @@ impl Plus {
         });
         plus.link
             .send_modify(|link| link.state = LinkState::from_file(&plus.load()));
+        let _ = plus.link_watch.send(plus.link_generation());
         // `plus.state` tells changes from here on.
         *plus.told.lock().unwrap_or_else(|e| e.into_inner()) = Some(plus.state());
         Ok(Some(plus))
@@ -685,6 +688,7 @@ impl Plus {
         // after this returns is never overwritten by this one.
         drop(self.file.lock().unwrap_or_else(|e| e.into_inner()));
         self.link.send_modify(|_| {});
+        let _ = self.link_watch.send(None);
         if let Some(task) = self
             .cleanup
             .lock()
@@ -906,7 +910,13 @@ impl Plus {
             link.gen = link.gen.checked_add(1).expect("link generation exhausted");
             link.state = state;
         });
+        let _ = self.link_watch.send(self.link_generation());
         self.tell_state();
+    }
+
+    /// Watch link transitions (approval, unlink, revoke, close).
+    pub fn link_watch(&self) -> watch::Receiver<Option<u64>> {
+        self.link_watch.subscribe()
     }
 
     /// Where this endpoint stands with Plus now.
@@ -1003,7 +1013,7 @@ impl Plus {
         Ok(key)
     }
 
-    fn revoke(&self, binding: Binding) {
+    pub(crate) fn revoke(&self, binding: Binding) {
         let _change = self.link_mutation.lock().unwrap_or_else(|e| e.into_inner());
         if !self.holds(binding) {
             return;
@@ -1019,7 +1029,7 @@ impl Plus {
         self.event(json!({"ev": "plus.link", "state": "unlinked", "already_unlinked": true}));
     }
 
-    fn note_reached(&self, reached: bool) {
+    pub(crate) fn note_reached(&self, reached: bool) {
         {
             let mut outage = self.outage.lock().unwrap_or_else(|e| e.into_inner());
             match (reached, outage.is_some()) {
@@ -1106,7 +1116,7 @@ impl Plus {
         Failure::Plus(error)
     }
 
-    fn linked(&self) -> Result<(Binding, Linked), Failure> {
+    pub(crate) fn linked(&self) -> Result<(Binding, Linked), Failure> {
         let link = self.link.borrow();
         match &link.state {
             LinkState::Linked(linked) => Ok((
@@ -1124,7 +1134,7 @@ impl Plus {
         self.linked().map(|(binding, _)| binding.endpoint)
     }
 
-    fn holds(&self, binding: Binding) -> bool {
+    pub(crate) fn holds(&self, binding: Binding) -> bool {
         !self.is_closed() && self.link_generation() == Some(binding.gen)
     }
 
@@ -1190,7 +1200,7 @@ impl Plus {
         Ok((answer.text(1)?.into(), answer.uint(2)?))
     }
 
-    async fn token(
+    pub(crate) async fn token(
         &self,
         binding: Binding,
         linked: &Linked,

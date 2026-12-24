@@ -180,6 +180,13 @@ fn one_allow_reaches_the_ticked_computers_only() {
             .contains(&json!("account-shared-allow")),
         "{hello}"
     );
+    assert!(
+        hello["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("plus-groups")),
+        "{hello}"
+    );
     let status = a.call("account.status", json!({}));
     assert_eq!(status["acceptShared"], true, "{status}");
     wait_for("Plus known to share", || {
