@@ -311,6 +311,7 @@ async fn older_plus_404_reports_unsupported_once_and_nudge_retries() {
             silence_timeout: Duration::from_secs(60),
             backoff_first: Duration::from_millis(50),
             backoff_max: Duration::from_millis(200),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -490,6 +491,7 @@ async fn rejects_oversized_frame_and_reconnects_on_nudge() {
             silence_timeout: Duration::from_secs(60),
             backoff_first: Duration::from_secs(30),
             backoff_max: Duration::from_secs(60),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -587,6 +589,131 @@ async fn idle_client_ten_minutes_with_pings_makes_no_new_request() {
     );
 
     handle.stop();
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// How often the client connects and mints a token in 1.2 s, against a server
+/// that answers each stream with `answer`, holds it open for `lasts`, and closes.
+async fn attempts(answer: Vec<u8>, lasts: Duration, steady_after: Duration) -> (usize, usize) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (streams, tokens) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (streams_s, tokens_s) = (streams.clone(), tokens.clone());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let (streams, tokens, answer) = (streams_s.clone(), tokens_s.clone(), answer.clone());
+            tokio::spawn(async move {
+                if read_http_request(&mut s).await.0 == "/v1/token" {
+                    let n = tokens.fetch_add(1, Ordering::SeqCst);
+                    let token = cbor_token(&format!("tok{n}"), 1_800_000_900);
+                    return write_cbor_response(&mut s, 200, &token).await;
+                }
+                streams.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(&answer).await;
+                let _ = s.flush().await;
+                tokio::time::sleep(lasts).await;
+            });
+        }
+    });
+    let (plus, dir) = open_linked_plus(&url);
+    let config = GroupsStreamConfig {
+        backoff_first: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(160),
+        steady_after,
+        ..Default::default()
+    };
+    let (handle, _rx) = GroupsEvents::start_with_config(plus, config).unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    handle.stop();
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+    (
+        streams.load(Ordering::SeqCst),
+        tokens.load(Ordering::SeqCst),
+    )
+}
+
+fn stream_of(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut answer =
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+            .to_vec();
+    frames
+        .iter()
+        .for_each(|frame| answer.extend_from_slice(frame));
+    answer
+}
+
+const LONG: Duration = Duration::from_secs(60);
+
+/// The waits are 20, 40, 80 and then 160 ms, each cut by up to a half.
+#[tokio::test]
+async fn streams_that_end_at_once_are_tried_less_and_less_often() {
+    let (streams, _) = attempts(stream_of(&[groups_frame(1)]), Duration::ZERO, LONG).await;
+    assert!((5..=20).contains(&streams), "{streams} streams");
+
+    // Each end asks for a new token. At most every other one is at once.
+    let ended = stream_of(&[groups_frame(1), end_unauthorized_frame()]);
+    let (streams, tokens) = attempts(ended, Duration::ZERO, LONG).await;
+    assert!((5..=40).contains(&streams), "{streams} streams");
+    assert!(tokens <= 22, "{tokens} tokens");
+}
+
+#[tokio::test]
+async fn a_server_that_asks_for_no_wait_is_waited_for_all_the_same() {
+    let busy =
+        b"HTTP/1.1 503 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (streams, _) = attempts(busy.to_vec(), Duration::ZERO, LONG).await;
+    assert!((5..=20).contains(&streams), "{streams} streams");
+}
+
+/// After a stream that lasted, the first wait is short again.
+#[tokio::test]
+async fn a_stream_that_lasted_is_a_good_one() {
+    let (lasts, steady) = (Duration::from_millis(80), Duration::from_millis(50));
+    let (streams, _) = attempts(stream_of(&[groups_frame(1)]), lasts, steady).await;
+    assert!(streams >= 9, "{streams} streams");
+}
+
+#[tokio::test]
+async fn pings_without_a_first_number_do_not_hold_the_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                if read_http_request(&mut s).await.0 == "/v1/token" {
+                    let token = cbor_token("tok", 1_800_000_900);
+                    return write_cbor_response(&mut s, 200, &token).await;
+                }
+                let _ = s.write_all(&stream_of(&[])).await;
+                while s.write_all(&ping_frame()).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        }
+    });
+    let (plus, dir) = open_linked_plus(&url);
+    let config = GroupsStreamConfig {
+        silence_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let (_handle, mut rx) = GroupsEvents::start_with_config(plus, config).unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap().state,
+        GroupsStreamState::Connecting
+    );
+    let next = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+    assert_eq!(
+        next.unwrap().unwrap().state,
+        GroupsStreamState::Disconnected
+    );
     server.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
