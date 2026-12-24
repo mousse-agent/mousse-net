@@ -2877,22 +2877,14 @@ where
         inner.persist()
     }
 
-    /// Remove, at once, the account grant of `identity`, closing its
-    /// connections: the account no longer names that device, and the next
-    /// list says so too. A grant made by pairing stays.
+    /// `identity` was taken off the account: end its account grant at once,
+    /// closing its connections, and stop asking for it here. The next list
+    /// says so too. A grant made by pairing stays.
     pub fn revoke_account_device(&self, identity: &IdentityPublicKey) -> Result<(), NetError> {
         let mut inner = lock(&self.shared);
         // No approval checked against the list installed now lets it in.
         inner.account_list = None;
-        let Some(id) = inner
-            .grants
-            .grants()
-            .find(|g| g.source != GrantSource::Local && g.identity == *identity)
-            .map(|g| g.id)
-        else {
-            return Ok(());
-        };
-        let events = inner.grants.remove(id);
+        let events = inner.grants.end_account_device(identity);
         inner.apply_grant_events(events);
         inner.persist()
     }

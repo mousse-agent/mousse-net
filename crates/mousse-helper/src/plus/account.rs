@@ -646,6 +646,7 @@ impl Account {
         if let Err(e) = engine.host.revoke_account_device(identity) {
             applog::line(format!("account trust: grant table not saved: {e}"));
         }
+        self.announce(engine);
         self.pairs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
