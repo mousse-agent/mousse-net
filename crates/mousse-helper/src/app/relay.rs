@@ -49,6 +49,8 @@
 //! then); removing an own relay closes the sessions through it.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -68,6 +70,7 @@ use mousse_net_core::relay_endpoint::{
     encode_keys_request, RelayEndpoint, RelayRoute, CALLER_KEY_INFO, PAIR_SECRET_INFO,
     REGISTRATION_KEY_INFO,
 };
+use mousse_net_core::route_select::{Way, WaySet};
 use mousse_net_core::{ConnectionId, ErrorCode};
 use mousse_net_io::caller::route_refused;
 use mousse_net_io::pipe::AddrPolicy;
@@ -99,6 +102,10 @@ use super::relay_store::{
 pub mod hosted;
 use super::{error, AppInfo, Shared};
 use crate::applog;
+
+/// How long a caller that lost the relay way may stay on the allow-set for
+/// its closed connections to say so ([`Leaving`]).
+const LEAVING_MAX: Duration = Duration::from_secs(2);
 
 /// The engine stream a caller opens to enroll its caller key.
 pub const KEYS_LABEL: &str = "mousse-keys";
@@ -240,6 +247,8 @@ pub struct State {
     /// File read-change-write steps run one at a time.
     io: Mutex<()>,
     allow: watch::Sender<AllowSet>,
+    /// How many [`Leaving`] each grant has.
+    leaving: Mutex<HashMap<u64, u32>>,
     runs: Mutex<HashMap<String, Vec<Run>>>,
     status: Mutex<HashMap<String, Status>>,
     invites: Mutex<Vec<OpenInvite>>,
@@ -294,6 +303,7 @@ impl State {
             files: Files::in_dir(&info.state_dir),
             io: Mutex::new(()),
             allow,
+            leaving: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
             invites: Mutex::new(Vec::new()),
@@ -1156,12 +1166,14 @@ fn listed_callers(shared: &Shared) -> (Vec<(u64, [u8; 32])>, Vec<u64>) {
 fn listed_callers_in(shared: &Shared, keys: &[GrantKey]) -> (Vec<(u64, [u8; 32])>, Vec<u64>) {
     let mut grants = shared.host.grants();
     grants.sort_by_key(|g| g.id.0);
+    let leaving = guard(&shared.relay.leaving).clone();
     let mut listed = Vec::new();
     let mut over = Vec::new();
     for g in grants {
         // Must-fail control (tests only): a grant without the relay way is
         // listed too.
-        if !g.ways.contains(mousse_net_core::route_select::Way::Relay)
+        if !g.ways.contains(Way::Relay)
+            && !leaving.contains_key(&g.id.0)
             && !cfg!(mousse_control = "relay-allow-ignores-ways")
         {
             continue;
@@ -1206,14 +1218,15 @@ pub fn grant_status(shared: &Shared, grant: u64) -> &'static str {
             .grants()
             .iter()
             .find(|g| g.id.0 == grant)
-            .is_some_and(|g| !g.ways.contains(mousse_net_core::route_select::Way::Relay))
+            .is_some_and(|g| !g.ways.contains(Way::Relay))
     };
-    if listed.iter().any(|(g, _)| *g == grant) {
+    // First: a caller that is leaving is still listed for a moment.
+    if relay_off() {
+        "way_off"
+    } else if listed.iter().any(|(g, _)| *g == grant) {
         "listed"
     } else if over.contains(&grant) {
         "limit"
-    } else if relay_off() {
-        "way_off"
     } else {
         "no_key"
     }
@@ -1317,6 +1330,61 @@ pub fn refresh_allow(shared: &Shared) {
             true
         }
     });
+}
+
+/// While it lives, a grant that loses the relay way keeps its caller
+/// listed, so its closed connections can still say `ROUTE_NOT_ALLOWED`
+/// through the relay. The host refuses everything else of it meanwhile. A
+/// removed grant is not listed either way.
+pub struct Leaving {
+    shared: Arc<Shared>,
+    grant: u64,
+    over: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl Leaving {
+    /// Made before the edit, so no check between the two drops the caller.
+    /// `None` for a grant that does not allow the relay now.
+    pub fn new(shared: &Arc<Shared>, grant: u64) -> Option<Self> {
+        let grants = shared.host.grants();
+        let now = grants.iter().find(|g| g.id.0 == grant)?;
+        if !now.ways.contains(Way::Relay) {
+            return None;
+        }
+        *guard(&shared.relay.leaving).entry(grant).or_default() += 1;
+        Some(Self {
+            shared: shared.clone(),
+            grant,
+            over: Box::pin(shared.host.connections_over(GrantId(grant), Way::Relay)),
+        })
+    }
+
+    /// The grant allows `ways` now. Without the relay, its caller leaves the
+    /// list once its connections there are over: at once with none, and
+    /// after [`LEAVING_MAX`] at the latest, whether the device answers or not.
+    pub fn finish(mut self, ways: WaySet) {
+        if ways.contains(Way::Relay) {
+            return;
+        }
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(LEAVING_MAX, &mut self.over).await;
+        });
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        {
+            let mut leaving = guard(&self.shared.relay.leaving);
+            if let Some(holds) = leaving.get_mut(&self.grant) {
+                *holds -= 1;
+                if *holds == 0 {
+                    leaving.remove(&self.grant);
+                }
+            }
+        }
+        refresh_allow(&self.shared);
+    }
 }
 
 /// Drop caller keys and recovery entries of grants that are gone: after
