@@ -5,11 +5,13 @@
 #![allow(dead_code)]
 
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mousse_net_core::identity::IdentityPublicKey;
 use mousse_net_core::pairing::RouteHost;
 use mousse_net_core::relay::{Class, RelayClientKey, RelayId, RelayLimits};
 use mousse_net_core::relay_endpoint::{derive_key, CALLER_KEY_INFO, REGISTRATION_KEY_INFO};
@@ -17,6 +19,7 @@ use mousse_net_core::time::UnixTime;
 use mousse_net_io::keystore::{relay_seed, KeyStorage};
 use mousse_net_io::relay::{dial_call, RelayAddr};
 use mousse_net_io::store::unhex;
+use mousse_net_io::{Caller, Connection, NetError};
 use mousse_relay::server::{self, Running, ServerConfig};
 use mousse_relay::state::{hex, StateDir};
 use serde_json::Value;
@@ -40,6 +43,9 @@ pub struct TestRelay {
     /// While true the forwarder carries nothing: open connections stay
     /// open but silent, new ones are taken and held.
     cut: tokio::sync::watch::Sender<bool>,
+    /// The forwarder carries nothing on these connections, in the order
+    /// they were made: they stay open but silent.
+    stalled: tokio::sync::watch::Sender<Range<usize>>,
 }
 
 fn now() -> UnixTime {
@@ -108,16 +114,18 @@ impl TestRelay {
         let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let front = listener.local_addr().unwrap();
         let (cut, cut_rx) = tokio::sync::watch::channel(false);
+        let (stalled, stalled_rx) = tokio::sync::watch::channel(0..0);
         let forwarder = rt.spawn({
             let connections = connections.clone();
             let live = live.clone();
             let bytes = bytes.clone();
             async move {
                 while let Ok((mut inbound, _)) = listener.accept().await {
-                    connections.fetch_add(1, Ordering::SeqCst);
+                    let no = connections.fetch_add(1, Ordering::SeqCst);
                     live.fetch_add(1, Ordering::SeqCst);
                     let held = Live(live.clone());
                     let mut cut = cut_rx.clone();
+                    let mut stalled = stalled_rx.clone();
                     let bytes = bytes.clone();
                     tokio::spawn(async move {
                         let _held = held;
@@ -130,10 +138,15 @@ impl TestRelay {
                         let Ok(out) = TcpStream::connect(target).await else {
                             return;
                         };
-                        let was_cut = tokio::select! {
-                            () = counted(&mut inbound, out, &bytes) => false,
-                            r = cut.wait_for(|c| *c) => r.is_ok(),
+                        let stall = async { stalled.wait_for(|s| s.contains(&no)).await.map(drop) };
+                        let (was_cut, was_stalled) = tokio::select! {
+                            () = counted(&mut inbound, out, &bytes) => (false, false),
+                            r = cut.wait_for(|c| *c) => (r.is_ok(), false),
+                            r = stall => (false, r.is_ok()),
                         };
+                        if was_stalled {
+                            std::future::pending::<()>().await;
+                        }
                         if was_cut {
                             // Silent until the cut ends, then dropped.
                             let _ = cut.wait_for(|c| !*c).await;
@@ -154,6 +167,7 @@ impl TestRelay {
             bytes,
             forwarder,
             cut,
+            stalled,
         }
     }
 
@@ -167,6 +181,12 @@ impl TestRelay {
     /// are carried again.
     pub fn resume(&self) {
         self.cut.send_replace(false);
+    }
+
+    /// Carry nothing more on the connections made while
+    /// [`TestRelay::connections`] was in `made`.
+    pub fn stall(&self, made: Range<usize>) {
+        self.stalled.send_replace(made);
     }
 
     /// A fresh enrollment link naming the forwarder.
@@ -230,6 +250,28 @@ impl TestRelay {
             ))
             .map(drop)
             .map_err(|e| e.word())
+    }
+
+    /// [`TestRelay::call`], then `caller` dials the host pinned as `pin` on
+    /// that circuit, and what the host answers.
+    pub fn dial_host(
+        &self,
+        handle: [u8; 32],
+        key: &RelayClientKey,
+        caller: &Caller,
+        pin: IdentityPublicKey,
+    ) -> Result<Connection, NetError> {
+        let addr = RelayAddr {
+            addr: self.front,
+            name: None,
+        };
+        self.rt.block_on(async {
+            let id = self.relay_id;
+            let circuit = dial_call(&addr, id, handle, key, Class::Interactive, WAIT);
+            let circuit = circuit.await.expect("the relay takes the key");
+            let answer = tokio::time::timeout(WAIT, caller.dial(circuit, pin));
+            answer.await.expect("the host answers")
+        })
     }
 
     /// Stop the relay and its forwarder: dials to it are refused.

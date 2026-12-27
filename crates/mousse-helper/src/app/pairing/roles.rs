@@ -42,7 +42,7 @@ pub(super) fn optional_ways(map: &Map<String, Value>) -> Result<Option<WaySet>, 
 /// `route_not_allowed`, and the device's streams on them end before the
 /// reply; its other connections, with every stream on them, other devices
 /// and listeners stay.
-pub(super) fn set_ways(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+pub(super) fn set_ways(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     if let Some(unknown) = map.keys().find(|k| !SET_WAYS_FIELDS.contains(&k.as_str())) {
         return error(id, "bad_request", format!("unknown field {unknown:?}"));
     }
@@ -64,6 +64,9 @@ pub(super) fn set_ways(shared: &Shared, id: &Value, map: &Map<String, Value>) ->
     if shared.removal.is_paused() {
         return super::paused(shared, id);
     }
+    // The relay cuts a caller it no longer lists. Without the relay way, the
+    // caller stays listed until its closed connections have said why.
+    let leaving = super::super::relay::Leaving::new(shared, grant);
     let edited = shared.host.set_ways(GrantId(grant), expected, ways);
     if matches!(edited, Ok((_, true)) | Err(RoleEditError::Unsettled(_))) {
         // The peer's streams on the connections the edit closed end before
@@ -73,8 +76,11 @@ pub(super) fn set_ways(shared: &Shared, id: &Value, map: &Map<String, Value>) ->
     match edited {
         Ok((now, changed)) => {
             if changed {
-                // The relay allow-set follows at once, not at the next check.
-                super::super::relay::refresh_allow(shared);
+                // The relay allow-set follows now, not at the next check.
+                match leaving {
+                    Some(leaving) => leaving.finish(now.ways),
+                    None => super::super::relay::refresh_allow(shared),
+                }
             }
             json!({
             "re": id,
