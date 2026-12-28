@@ -40,7 +40,7 @@ pub(super) fn optional_ways(map: &Map<String, Value>) -> Result<Option<WaySet>, 
 /// revision, changed}`: the grant's device may come in on these ways only
 /// from now on. Its live connections on a way taken away close with
 /// `route_not_allowed`; its others, other devices and listeners stay.
-pub(super) fn set_ways(shared: &Shared, id: &Value, map: &Map<String, Value>) -> Value {
+pub(super) fn set_ways(shared: &Arc<Shared>, id: &Value, map: &Map<String, Value>) -> Value {
     if let Some(unknown) = map.keys().find(|k| !SET_WAYS_FIELDS.contains(&k.as_str())) {
         return error(id, "bad_request", format!("unknown field {unknown:?}"));
     }
@@ -62,11 +62,17 @@ pub(super) fn set_ways(shared: &Shared, id: &Value, map: &Map<String, Value>) ->
     if shared.removal.is_paused() {
         return super::paused(shared, id);
     }
+    // The relay cuts a caller it no longer lists. Without the relay way, the
+    // caller stays listed until its closed connections have said why.
+    let leaving = super::super::relay::Leaving::new(shared, grant);
     match shared.host.set_ways(GrantId(grant), expected, ways) {
         Ok((now, changed)) => {
             if changed {
-                // The relay allow-set follows at once, not at the next check.
-                super::super::relay::refresh_allow(shared);
+                // The relay allow-set follows now, not at the next check.
+                match leaving {
+                    Some(leaving) => leaving.finish(now.ways),
+                    None => super::super::relay::refresh_allow(shared),
+                }
             }
             json!({
             "re": id,
