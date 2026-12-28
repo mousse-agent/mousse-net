@@ -35,6 +35,7 @@
 //! after the join-proof wait is refused even before the ticker runs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2433,6 +2434,29 @@ where
     /// The way inbound `conn` came in on, while it is registered.
     pub fn connection_way(&self, conn: ConnectionId) -> Option<Way> {
         lock(&self.shared).way_of(conn)
+    }
+
+    /// Resolves once every connection `grant` has on `way` now is over, its
+    /// closing `GOAWAY` and linger included. Closes nothing by itself.
+    pub fn connections_over(
+        &self,
+        grant: GrantId,
+        way: Way,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let inner = lock(&self.shared);
+        let drivers: Vec<CmdSender> = inner
+            .gates
+            .iter()
+            .filter(|(_, g)| {
+                g.way() == way && matches!(g.state(), GateState::Live { grant: b } if *b == grant)
+            })
+            .filter_map(|(conn, _)| inner.conns.get(conn).cloned())
+            .collect();
+        async move {
+            for driver in drivers {
+                driver.over().await;
+            }
+        }
     }
 
     /// Whether this profile denied `identity`: a Pair with IP first contact

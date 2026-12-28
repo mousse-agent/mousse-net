@@ -1411,6 +1411,11 @@ impl CmdSender {
         }
         self.tx.send(cmd).map_err(drop)
     }
+
+    /// Resolves once the driver has ended: it takes commands until then.
+    pub(crate) async fn over(&self) {
+        self.tx.closed().await;
+    }
 }
 
 /// The mux limits of a connection admitted by `streams`: `MAX_PEER_STREAMS`
