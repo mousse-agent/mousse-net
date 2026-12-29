@@ -146,11 +146,17 @@ fn tickets_follow_the_contract_with_plain_concatenation() {
     let (g, m) = (id(1, 7), id(2, 9));
     let hk = Hkdf::<Sha256>::new(None, &[3u8; 32]);
     let mut full = [0u8; 32];
-    hk.expand(&[&b"spaces/ticket-id/v1"[..], &g[..], &m[..]].concat(), &mut full)
-        .unwrap();
+    hk.expand(
+        &[&b"spaces/ticket-id/v1"[..], &g[..], &m[..]].concat(),
+        &mut full,
+    )
+    .unwrap();
     assert_eq!(seed.ticket_id(&g, &m), full[..16]);
-    hk.expand(&[&b"spaces/ticket/v1"[..], &g[..], &m[..]].concat(), &mut full)
-        .unwrap();
+    hk.expand(
+        &[&b"spaces/ticket/v1"[..], &g[..], &m[..]].concat(),
+        &mut full,
+    )
+    .unwrap();
     assert_eq!(*seed.ticket_secret(&g, &m), full);
     // Group and member are not interchangeable, and seeds differ.
     assert_ne!(seed.ticket_id(&g, &m), seed.ticket_id(&m, &g));

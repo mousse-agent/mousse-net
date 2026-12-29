@@ -166,7 +166,11 @@ impl TicketSeed {
     }
 
     /// The secret of that ticket.
-    pub fn ticket_secret(&self, group: &[u8; ID_LEN], member: &[u8; ID_LEN]) -> Zeroizing<[u8; 32]> {
+    pub fn ticket_secret(
+        &self,
+        group: &[u8; ID_LEN],
+        member: &[u8; ID_LEN],
+    ) -> Zeroizing<[u8; 32]> {
         expand(&self.0, &ticket_info(TICKET_INFO, group, member))
     }
 }
@@ -457,8 +461,7 @@ impl Recipient {
             if account != check.account {
                 return Err(SlotError::Account);
             }
-            if writer.identity == check.reader.identity
-                || writer.endpoint == check.reader.endpoint
+            if writer.identity == check.reader.identity || writer.endpoint == check.reader.endpoint
             {
                 return Err(SlotError::OwnSlot);
             }
