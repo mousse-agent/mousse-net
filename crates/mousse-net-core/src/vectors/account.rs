@@ -10,8 +10,8 @@ use crate::account::{
     caller_key, key_id, pair_secret, verify_approval, verify_list, AccountId, AccountKind,
     AgreementKey, Approval, DeviceList, EndpointId, KeyLink, KeyPin, Last, ListError, ListMember,
     Me, MemberStatement, Order, SignedApproval, SignedMember, ACCOUNT_KEY_CHAIN_MAX,
-    ACCOUNT_KEY_DOMAIN, ACCOUNT_LIST_MAX_LIFETIME_SECS, ACCOUNT_MEMBERS_MAX, APPROVAL_DOMAIN,
-    APPROVAL_TARGETS_MAX, DEVICES_DOMAIN, MEMBER_DOMAIN,
+    ACCOUNT_KEY_DOMAIN, ACCOUNT_LIST_MAX_LIFETIME_SECS, APPROVAL_DOMAIN, APPROVAL_TARGETS_MAX,
+    DEVICES_DOMAIN, MEMBER_DOMAIN,
 };
 use crate::cbor::{self, Value};
 use crate::grants::Role;
@@ -394,7 +394,6 @@ pub(super) fn account_vectors() -> J {
             "approval_domain": APPROVAL_DOMAIN,
             "approval_targets_max": APPROVAL_TARGETS_MAX,
             "list_max_lifetime_secs": ACCOUNT_LIST_MAX_LIFETIME_SECS,
-            "members_max": ACCOUNT_MEMBERS_MAX,
             "key_chain_max": ACCOUNT_KEY_CHAIN_MAX,
             "clock_skew_secs": SKEW,
         },
