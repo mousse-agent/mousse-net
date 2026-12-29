@@ -482,17 +482,24 @@ impl Recipient {
         let generation = rec.uint(10)?;
         let chunk_count = rec.uint(11)?;
         let ticket_seed = TicketSeed::from_bytes(rec.fixed::<32>(12)?);
-        if account != check.account {
-            return Err(SlotError::Account);
-        }
-        if writer.identity == check.reader.identity || writer.endpoint == check.reader.endpoint {
-            return Err(SlotError::OwnSlot);
-        }
-        if writer != check.writer {
-            return Err(SlotError::Writer);
-        }
-        if reader != check.reader {
-            return Err(SlotError::Reader);
+        if cfg!(mousse_control = "groups-slot-unbound") {
+            // Must-fail control (tests only): skip the sender and recipient
+            // bindings.
+        } else {
+            if account != check.account {
+                return Err(SlotError::Account);
+            }
+            if writer.identity == check.reader.identity
+                || writer.endpoint == check.reader.endpoint
+            {
+                return Err(SlotError::OwnSlot);
+            }
+            if writer != check.writer {
+                return Err(SlotError::Writer);
+            }
+            if reader != check.reader {
+                return Err(SlotError::Reader);
+            }
         }
         if check.seen.is_some_and(|seen| sequence < seen) {
             return Err(SlotError::Stale);

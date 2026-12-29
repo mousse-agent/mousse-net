@@ -1,0 +1,43 @@
+# Groups across an account's computers: Groups slots carry offers between
+# computers of one account, and a computer binds its Groups device key to
+# its identity (mousse-spaces docs/groups-account-devices.md §4 F3, §6).
+# Format: checks/README.md.
+
+phase = "groups"
+title = "Groups: account slots and device bindings"
+plan = "crates/mousse-net-core/src/groups_slots.rs"
+
+[defer]
+
+[[check]]
+id = "groups.records"
+title = "Groups slot derivations, sealed recipient and book records with their bindings, book packing, and the Groups device binding"
+plan = "mousse-spaces docs/groups-account-devices.md §4 F3, §6"
+targets = ["linux-x64", "macos-arm64", "windows-x64"]
+judge = "cargo-test"
+min_tests = 15
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "--no-fail-fast", "groups_"]
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-net-core", "--no-fail-fast", "groups_"]
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "--no-fail-fast", "groups_"]
+
+[[check.control]]
+name = "groups-device-unsigned"
+breaks = "a Groups device binding counts without its identity key's signature, so anyone can bind a device key to another computer"
+env = { RUSTFLAGS = '--cfg mousse_control="groups-device-unsigned"' }
+
+[[check.control]]
+name = "groups-slot-unbound"
+breaks = "a recipient slot counts whatever writer, reader or account it names, so a slot sealed for another computer or written by this one is accepted"
+env = { RUSTFLAGS = '--cfg mousse_control="groups-slot-unbound"' }
