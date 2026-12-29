@@ -111,8 +111,7 @@
     "devices_domain": "mousse-plus-devices-v1",
     "key_chain_max": 32,
     "list_max_lifetime_secs": 86400,
-    "member_domain": "mousse-account-member-v1",
-    "members_max": 64
+    "member_domain": "mousse-account-member-v1"
   },
   "description": "Account trust (docs/account-trust-design.md §4, §16): member statements, the account key chain, a device list, request and answer bodies, pair material, list refusals and an approval for other computers with its refusals. Signatures are ECDSA P-256 / SHA-256, raw r‖s, RFC 6979.",
   "device_list": {

@@ -52,16 +52,14 @@ pub const ACCOUNT_KEY_DOMAIN: &str = "mousse-plus-account-key-v1";
 /// Domain of an approval of a client app for other computers
 /// (identity-signed, §16).
 pub const APPROVAL_DOMAIN: &str = "mousse-account-approval-v1";
-/// The most computers one approval may name: every other member of a full
-/// list.
-pub const APPROVAL_TARGETS_MAX: usize = ACCOUNT_MEMBERS_MAX - 1;
+/// The most computers one approval of a client app may name. Device lists
+/// have no member cap; this approval bound is separate and unchanged.
+pub const APPROVAL_TARGETS_MAX: usize = 63;
 
 /// The longest a device list may be valid: `not after − issued at`. The
 /// owner's offline limit: a computer that cannot reach Plus fails closed
 /// after it (design §5.3).
 pub const ACCOUNT_LIST_MAX_LIFETIME_SECS: u64 = 86_400;
-/// The most members a device list may name.
-pub const ACCOUNT_MEMBERS_MAX: usize = 64;
 /// The most links an account key chain may hold.
 pub const ACCOUNT_KEY_CHAIN_MAX: usize = 32;
 /// The longest platform text, in bytes.
@@ -789,8 +787,6 @@ pub enum ListError {
     /// Step 5: members out of endpoint-id order, or an endpoint id or
     /// identity key twice.
     Duplicate,
-    /// Step 5: more than [`ACCOUNT_MEMBERS_MAX`] members.
-    TooMany,
     /// Step 6: the list does not name this device as it is. It passed
     /// every other check, so its checkpoint replaces the last one: an
     /// older list that named this device never counts again.
@@ -824,7 +820,6 @@ impl fmt::Display for ListError {
             ListError::Member(i, e) => write!(f, "device list member {i}: {e}"),
             ListError::MemberAccount(i) => write!(f, "device list member {i}: another account"),
             ListError::Duplicate => f.write_str("device list members repeat or are out of order"),
-            ListError::TooMany => f.write_str("device list has too many members"),
             ListError::NotMember(_) => f.write_str("device list does not name this device"),
         }
     }
@@ -888,9 +883,6 @@ fn verify_list_inner(
     let not_after = UnixTime(f.uint(7).map_err(field)?);
     let raw_members = f.array(8).map_err(field)?;
     f.finish().map_err(field)?;
-    if raw_members.len() > ACCOUNT_MEMBERS_MAX {
-        return Err(ListError::TooMany);
-    }
     let (signer, signer_until) = pin.key_for(&kid, now).ok_or(ListError::UnknownKey)?;
     if cfg!(mousse_control = "account-any-signer") {
         // Must-fail control (tests only): skip the list signature.
