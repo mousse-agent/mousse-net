@@ -35,6 +35,7 @@ mod changes;
 pub use changes::listed_interface_ips;
 mod engine_ops;
 mod frame;
+mod groups_ops;
 mod netgen;
 mod out;
 mod pairing;
@@ -1496,6 +1497,10 @@ impl Shared {
                 drop(core);
                 relay::on_request(self, id, op, &map);
             }
+            op if groups_ops::OPS.contains(&op) => {
+                drop(core);
+                groups_ops::on_request(self, id, op, &map);
+            }
             op if engine_ops::OPS.contains(&op) => {
                 drop(core);
                 engine_ops::on_request(self, id, op, &map);
@@ -1550,6 +1555,8 @@ impl Shared {
         if let Some(account) = self.engine.account() {
             features.push("account-access");
             features.push("account-computers");
+            // Groups across the account's computers (groups_ops).
+            features.push("groups-slots");
             // One Allow for chosen computers (§16): until Plus is known
             // not to serve it (ops then answer `unsupported`).
             if account.shared.supported() != Some(false) {

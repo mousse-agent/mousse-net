@@ -4,8 +4,8 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use mousse_net_core::account::{AccountKind, AgreementKey, MemberStatement};
 use mousse_net_core::identity::SoftwareKey;
@@ -44,19 +44,19 @@ struct Shelf {
 /// One endpoint's view of the shared directory.
 #[derive(Clone)]
 struct MemDir {
-    shelf: Rc<RefCell<Shelf>>,
+    shelf: Arc<Mutex<Shelf>>,
     me: [u8; ID_LEN],
 }
 
 impl Dir for MemDir {
     async fn get(&self, slot: &[u8; 32]) -> Result<Option<Vec<u8>>, GroupsError> {
-        let mut s = self.shelf.borrow_mut();
+        let mut s = self.shelf.lock().unwrap();
         s.log.push(("get", self.me, *slot));
         Ok(s.slots.get(slot).map(|x| x.sealed.clone()))
     }
 
     async fn put(&self, slot: &[u8; 32], version: u64, sealed: &[u8]) -> Result<Put, GroupsError> {
-        let mut s = self.shelf.borrow_mut();
+        let mut s = self.shelf.lock().unwrap();
         s.log.push(("put", self.me, *slot));
         if let Some(wait) = s.rate_limit_next.take() {
             return Err(GroupsError::RateLimited(wait));
@@ -92,7 +92,7 @@ impl Dir for MemDir {
     }
 
     async fn version(&self, slot: &[u8; 32]) -> Result<u64, GroupsError> {
-        let s = self.shelf.borrow();
+        let s = self.shelf.lock().unwrap();
         Ok(s.slots
             .get(slot)
             .filter(|x| x.owner == self.me)
@@ -100,7 +100,7 @@ impl Dir for MemDir {
     }
 
     async fn delete(&self, slot: &[u8; 32]) -> Result<(), GroupsError> {
-        let mut s = self.shelf.borrow_mut();
+        let mut s = self.shelf.lock().unwrap();
         s.log.push(("delete", self.me, *slot));
         if s.slots.get(slot).is_some_and(|x| x.owner == self.me) {
             s.slots.remove(slot);
@@ -145,7 +145,7 @@ impl Computer {
 /// An account of computers A, B, C (and D, blocked by everyone here), a
 /// phone, and a computer E on another list, over one directory.
 struct World {
-    shelf: Rc<RefCell<Shelf>>,
+    shelf: Arc<Mutex<Shelf>>,
     a: Computer,
     b: Computer,
     c: Computer,
@@ -157,7 +157,7 @@ struct World {
 impl World {
     fn new() -> Self {
         Self {
-            shelf: Rc::default(),
+            shelf: Arc::default(),
             a: Computer::new(10),
             b: Computer::new(20),
             c: Computer::new(30),
@@ -199,11 +199,11 @@ impl World {
     }
 
     fn requests(&self) -> usize {
-        self.shelf.borrow().log.len()
+        self.shelf.lock().unwrap().log.len()
     }
 
     fn writes_since(&self, from: usize) -> Vec<(&'static str, [u8; 32])> {
-        self.shelf.borrow().log[from..]
+        self.shelf.lock().unwrap().log[from..]
             .iter()
             .filter(|(op, _, _)| *op != "get")
             .map(|(op, _, s)| (*op, *s))
@@ -217,7 +217,8 @@ impl World {
 
     fn sealed(&self, slot: &[u8; 32]) -> Option<Vec<u8>> {
         self.shelf
-            .borrow()
+            .lock()
+            .unwrap()
             .slots
             .get(slot)
             .map(|x| x.sealed.clone())
@@ -477,7 +478,7 @@ async fn groups_slots_blocked_and_unlisted_computers_are_never_written_to_or_rea
     let reads = b.read(&w, &w.b).await;
     let writers: Vec<EndpointId> = reads.iter().map(|r| r.writer.endpoint).collect();
     assert_eq!(writers, vec![w.a.endpoint(), w.c.endpoint()]);
-    let asked: Vec<[u8; 32]> = w.shelf.borrow().log[at..]
+    let asked: Vec<[u8; 32]> = w.shelf.lock().unwrap().log[at..]
         .iter()
         .map(|(_, _, s)| *s)
         .collect();
@@ -524,7 +525,8 @@ async fn groups_slots_quota_keeps_the_previous_generation_whole() {
     assert!(count > 2);
     let before: BTreeMap<[u8; 32], Vec<u8>> = w
         .shelf
-        .borrow()
+        .lock()
+        .unwrap()
         .slots
         .iter()
         .map(|(k, v)| (*k, v.sealed.clone()))
@@ -533,7 +535,7 @@ async fn groups_slots_quota_keeps_the_previous_generation_whole() {
     b.read(&w, &w.b).await;
 
     // Room for two more slots: the new book needs more.
-    w.shelf.borrow_mut().quota = Some(before.len() + 2);
+    w.shelf.lock().unwrap().quota = Some(before.len() + 2);
     let e = a
         .publish(&w, &w.a, &view, entries(61), &[])
         .await
@@ -541,7 +543,8 @@ async fn groups_slots_quota_keeps_the_previous_generation_whole() {
     assert_eq!(e, GroupsError::Quota);
     let after: BTreeMap<[u8; 32], Vec<u8>> = w
         .shelf
-        .borrow()
+        .lock()
+        .unwrap()
         .slots
         .iter()
         .map(|(k, v)| (*k, v.sealed.clone()))
@@ -560,7 +563,7 @@ async fn groups_slots_quota_keeps_the_previous_generation_whole() {
     assert_eq!(got.entries.len(), 60);
 
     // Once Plus stores again, the next publish goes through.
-    w.shelf.borrow_mut().quota = None;
+    w.shelf.lock().unwrap().quota = None;
     let p = a.publish(&w, &w.a, &view, entries(61), &[]).await.unwrap();
     assert!(p.generation > first.generation);
 }
@@ -569,7 +572,7 @@ async fn groups_slots_quota_keeps_the_previous_generation_whole() {
 async fn groups_slots_rate_limited_is_answered_with_its_wait_and_nothing_more_is_sent() {
     let w = World::new();
     let mut a = Side::default();
-    w.shelf.borrow_mut().rate_limit_next = Some(7);
+    w.shelf.lock().unwrap().rate_limit_next = Some(7);
     let e = a
         .publish(&w, &w.a, &w.view(&w.a), entries(3), &[])
         .await
@@ -577,7 +580,8 @@ async fn groups_slots_rate_limited_is_answered_with_its_wait_and_nothing_more_is
     assert_eq!(e, GroupsError::RateLimited(7));
     let puts = w
         .shelf
-        .borrow()
+        .lock()
+        .unwrap()
         .log
         .iter()
         .filter(|(op, _, _)| *op == "put")
@@ -588,7 +592,7 @@ async fn groups_slots_rate_limited_is_answered_with_its_wait_and_nothing_more_is
 #[tokio::test(start_paused = true)]
 async fn groups_slots_one_retry_is_scheduled_and_a_newer_one_replaces_it() {
     let slots = Slots::in_dir(&std::env::temp_dir());
-    let ran = std::sync::Arc::new(AtomicUsize::new(0));
+    let ran = Arc::new(AtomicUsize::new(0));
     for _ in 0..2 {
         let ran = ran.clone();
         slots.retry_once(std::time::Duration::from_secs(5), async move {
@@ -635,7 +639,7 @@ async fn groups_slots_a_missing_chunk_reads_incomplete_and_resumes() {
     a.publish(&w, &w.a, &view, entries(41), &[]).await.unwrap();
     let gen = a.state.current.clone().unwrap();
     let missing = gen.key.chunk_id(gen.generation, 1);
-    let held = w.shelf.borrow_mut().slots.remove(&missing).unwrap();
+    let held = w.shelf.lock().unwrap().slots.remove(&missing).unwrap();
 
     let reads = b.read(&w, &w.b).await;
     let got = from(&reads, &w.a);
@@ -643,7 +647,7 @@ async fn groups_slots_a_missing_chunk_reads_incomplete_and_resumes() {
     assert_eq!(got.entries.len(), 40, "what was read before is kept");
     let seen = b.state.seen[&w.a.endpoint().0];
 
-    w.shelf.borrow_mut().slots.insert(missing, held);
+    w.shelf.lock().unwrap().slots.insert(missing, held);
     let reads = b.read(&w, &w.b).await;
     let got = from(&reads, &w.a);
     assert_eq!(got.state, ReadState::Ok);
@@ -663,7 +667,7 @@ async fn groups_slots_an_older_recipient_slot_replayed_is_refused() {
     let mut b = Side::default();
     assert_eq!(from(&b.read(&w, &w.b).await, &w.a).entries.len(), 3);
     // Plus serves the old slot again.
-    w.shelf.borrow_mut().slots.get_mut(&slot).unwrap().sealed = old;
+    w.shelf.lock().unwrap().slots.get_mut(&slot).unwrap().sealed = old;
     let reads = b.read(&w, &w.b).await;
     let got = from(&reads, &w.a);
     assert_eq!(got.state, ReadState::Incomplete);
@@ -823,14 +827,14 @@ async fn groups_slots_secrets_never_reach_errors_logs_or_debug() {
 
     // Errors of every kind, and the log lines they and refusals leave.
     let mut texts = vec![format!("{p:?}"), format!("{:?}", a.state)];
-    w.shelf.borrow_mut().quota = Some(0);
+    w.shelf.lock().unwrap().quota = Some(0);
     let e = a
         .publish(&w, &w.a, &view, entries(6), &[])
         .await
         .unwrap_err();
     texts.push(format!("{e} {e:?} {}", e.word()));
-    w.shelf.borrow_mut().quota = None;
-    w.shelf.borrow_mut().rate_limit_next = Some(3);
+    w.shelf.lock().unwrap().quota = None;
+    w.shelf.lock().unwrap().rate_limit_next = Some(3);
     let e = a
         .publish(&w, &w.a, &view, entries(7), &[])
         .await
@@ -838,7 +842,7 @@ async fn groups_slots_secrets_never_reach_errors_logs_or_debug() {
     texts.push(format!("{e} {e:?}"));
     // A recipient slot that does not open, and a state that cannot be saved.
     let slot = w.recipient(&w.a, &w.b);
-    w.shelf.borrow_mut().slots.get_mut(&slot).unwrap().sealed[30] ^= 1;
+    w.shelf.lock().unwrap().slots.get_mut(&slot).unwrap().sealed[30] ^= 1;
     let mut b = Side::default();
     let reads = b.read(&w, &w.b).await;
     texts.push(format!("{reads:?}"));

@@ -438,7 +438,7 @@ fn digest(entries: &[Entry]) -> [u8; 32] {
     Sha256::digest(&*bytes).into()
 }
 
-type Save<'a> = &'a mut dyn FnMut(&State) -> Result<(), GroupsError>;
+type Save<'a> = &'a mut (dyn FnMut(&State) -> Result<(), GroupsError> + Send);
 
 /// Publish `entries` (this computer's full set) to every computer of
 /// `view`, raising only the sequence of the readers in `issued`.
@@ -1002,7 +1002,7 @@ struct Inner {
 /// What every op runs under: the directory, the view of the list, this
 /// computer's agreement key, the link (endpoint) and its sealing key, and
 /// whether the link still holds.
-pub(crate) struct Run<'a, D: Dir> {
+pub(crate) struct Run<'a, D: Dir + Sync> {
     pub dir: &'a D,
     pub view: &'a View,
     pub agreement: &'a AgreementKey,
@@ -1062,7 +1062,7 @@ impl Slots {
     }
 
     /// The state of `run`'s link, loaded once per link.
-    async fn lock<D: Dir>(&self, run: &Run<'_, D>) -> tokio::sync::MutexGuard<'_, Inner> {
+    async fn lock<D: Dir + Sync>(&self, run: &Run<'_, D>) -> tokio::sync::MutexGuard<'_, Inner> {
         let mut inner = self.inner.lock().await;
         if inner.link != Some(run.link) {
             *inner = Inner {
@@ -1075,10 +1075,10 @@ impl Slots {
     }
 
     /// Saves for `run`'s link while it holds.
-    fn saver<'a, D: Dir>(
+    fn saver<'a, D: Dir + Sync>(
         &'a self,
         run: &'a Run<'_, D>,
-    ) -> impl FnMut(&State) -> Result<(), GroupsError> + 'a {
+    ) -> impl FnMut(&State) -> Result<(), GroupsError> + Send + 'a {
         move |s: &State| {
             if (run.still)() {
                 self.store.save(run.key, s)
@@ -1088,7 +1088,7 @@ impl Slots {
         }
     }
 
-    pub(crate) async fn publish<D: Dir>(
+    pub(crate) async fn publish<D: Dir + Sync>(
         &self,
         run: &Run<'_, D>,
         entries: Vec<Entry>,
@@ -1113,7 +1113,7 @@ impl Slots {
         out
     }
 
-    pub(crate) async fn read<D: Dir>(
+    pub(crate) async fn read<D: Dir + Sync>(
         &self,
         run: &Run<'_, D>,
         only: Option<&[EndpointId]>,

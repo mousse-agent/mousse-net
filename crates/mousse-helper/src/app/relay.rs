@@ -311,6 +311,13 @@ impl State {
         self.seed.as_ref().map(|s| &**s).map_err(Clone::clone)
     }
 
+    /// The key sealing the Groups slot state of the Plus link `link`
+    /// (`crate::plus::groups_slots`): from the relay seed, like every other
+    /// sealed secret, so a new link opens nothing of the old one's.
+    pub(crate) fn groups_seal_key(&self, link: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>, String> {
+        Ok(derive_secret(self.seed()?, GROUPS_SEAL_INFO, link))
+    }
+
     fn key(&self, info: &str, salt: &str) -> Result<Arc<RelayClientKey>, String> {
         let salt = unhex(salt).map_err(|e| e.to_string())?;
         derive_key(self.seed()?, info, &salt)
@@ -1503,6 +1510,8 @@ const SEAL_INFO: &str = "mousse-relay-seal-v1";
 const SEALED_PAIR_SECRET: &str = "pair-secret";
 /// What is sealed: the ticket's invitation tag.
 const SEALED_JOIN_TAG: &str = "join-tag";
+/// HKDF info of the key sealing the Groups slot state.
+const GROUPS_SEAL_INFO: &str = "mousse-groups-seal-v1";
 
 /// The key sealing `what` of the host `pin`: from the relay seed, which is
 /// kept where the identity key is, so no relay secret is in a plain file.
