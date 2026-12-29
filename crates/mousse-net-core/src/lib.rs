@@ -20,6 +20,8 @@
 //! - [`session`]: certificate-driven session lifetime and path switching.
 //! - [`pairmail`]: per-pairing directory and mailbox material from the pair
 //!   secret, sealing, and the manifest pin check.
+//! - [`groups_slots`]: Groups slots, the sealed directory slots that carry
+//!   Groups offers between an account's computers.
 //! - [`removal`]: "remove on all my hosts": grant lists, signed removals
 //!   and the host's checks.
 //! - [`relay`]: the relay protocol and the relay's admission state machine.
@@ -181,6 +183,7 @@ pub mod conn_id;
 pub mod control;
 pub mod cpace;
 pub mod grants;
+pub mod groups_slots;
 pub mod identity;
 pub mod limits;
 pub mod manifest;
