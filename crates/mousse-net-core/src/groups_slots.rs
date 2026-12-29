@@ -228,7 +228,7 @@ pub struct RecipientCheck {
 /// 5 generation, 6 index, 7 count, 8 fragment of the book stream. The
 /// stream is the array of entries, each `{1: group, 2: member, 3:
 /// descriptor, 4: tag key}`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Chunk {
     /// W.
     pub writer: Party,
@@ -243,7 +243,7 @@ pub struct Chunk {
 }
 
 /// One membership a writer offers its readers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The Group's 16-byte id.
     pub group: [u8; ID_LEN],
@@ -253,6 +253,33 @@ pub struct Entry {
     pub descriptor: Vec<u8>,
     /// The member's tag key, opaque and secret.
     pub tag_key: Zeroizing<Vec<u8>>,
+}
+
+// Chunks and entries hold tag keys: their Debug output never shows them.
+impl fmt::Debug for Chunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Chunk")
+            .field("writer", &self.writer)
+            .field("generation", &self.generation)
+            .field("index", &self.index)
+            .field("count", &self.count)
+            .field("fragment", &format_args!("({} bytes)", self.fragment.len()))
+            .finish()
+    }
+}
+
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Entry")
+            .field("group", &self.group)
+            .field("member", &self.member)
+            .field(
+                "descriptor",
+                &format_args!("({} bytes)", self.descriptor.len()),
+            )
+            .field("tag_key", &format_args!("…"))
+            .finish()
+    }
 }
 
 /// Why a Groups slot was refused.

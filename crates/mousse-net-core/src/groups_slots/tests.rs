@@ -428,3 +428,17 @@ fn the_seal_overhead_is_exact_at_the_slot_limit() {
     let sealed = pairmail::seal(&[1; 32], [0; 24], &vec![0; CHUNK_PLAINTEXT_MAX]);
     assert_eq!(sealed.len(), SLOT_VALUE_MAX);
 }
+
+#[test]
+fn debug_output_never_shows_tag_keys_or_book_bytes() {
+    let mut e = entry(1);
+    e.tag_key = Zeroizing::new(vec![0xee; 32]);
+    let w = Computer::new(0x10);
+    let chunk = pack_book(&w.party(), 1, std::slice::from_ref(&e)).remove(0);
+    for text in [format!("{e:?}"), format!("{chunk:?}")] {
+        assert!(!text.contains("238"), "{text}");
+        assert!(!text.contains("ee, ee"), "{text}");
+    }
+    // The fragment holds the tag key's bytes; its Debug shows only a length.
+    assert!(chunk.fragment.windows(32).any(|w| w == [0xee; 32]));
+}
