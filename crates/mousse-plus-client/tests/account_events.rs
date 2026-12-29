@@ -717,3 +717,59 @@ async fn pings_without_a_first_number_do_not_hold_the_stream() {
     server.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn dir_frames_reach_their_own_receiver_in_order() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let dir_frame = |seq: u64, writer: u8| {
+        encode_frame(vec![
+            (1, Value::Text("dir".into())),
+            (2, Value::Uint(seq)),
+            (3, Value::Bytes(vec![writer; 16])),
+        ])
+    };
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let (path, _auth, _body) = read_http_request(&mut s).await;
+            match path.as_str() {
+                "/v1/token" => {
+                    write_cbor_response(&mut s, 200, &cbor_token("tok1", 1_800_000_900)).await;
+                }
+                "/v1/account/events" => {
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                        )
+                        .await;
+                    let _ = write_chunk(&mut s, &groups_frame(1)).await;
+                    let _ = write_chunk(&mut s, &dir_frame(3, 5)).await;
+                    let _ = write_chunk(&mut s, &dir_frame(1, 6)).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                other => panic!("unexpected path {other}"),
+            }
+        }
+    });
+
+    let (plus, dir) = open_linked_plus(&url);
+    let (handle, mut rx, mut dirs) = GroupsEvents::start_with_dir(plus).unwrap();
+    let first = dirs.recv().await.unwrap();
+    assert_eq!((first.writer, first.seq), ([5; 16], 3));
+    let second = dirs.recv().await.unwrap();
+    assert_eq!((second.writer, second.seq), ([6; 16], 1));
+    // Dir frames are not stream states.
+    while let Ok(ev) = rx.try_recv() {
+        assert!(matches!(
+            ev.state,
+            GroupsStreamState::Connecting | GroupsStreamState::Connected
+        ));
+    }
+    handle.stop();
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
