@@ -47,6 +47,11 @@ breaks = "a member statement counts without its identity key's signature, so Plu
 env = { RUSTFLAGS = '--cfg mousse_control="account-member-unsigned"' }
 
 [[check.control]]
+name = "account-fresh-unsigned"
+breaks = "a fresh-check proof counts without the account key's signature, so anyone can claim an online check for a first Groups link"
+env = { RUSTFLAGS = '--cfg mousse_control="account-fresh-unsigned"' }
+
+[[check.control]]
 name = "account-approval-unsigned"
 breaks = "an approval for other computers counts without the approving computer's signature, so Plus can approve a phone on every computer"
 env = { RUSTFLAGS = '--cfg mousse_control="account-approval-unsigned"' }
