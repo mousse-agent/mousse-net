@@ -257,3 +257,89 @@ fn groups_slots_a_restart_marker_reads_every_listed_writer_once() {
         "read once, not again on connect"
     );
 }
+
+#[test]
+fn groups_slots_a_list_that_arrives_after_the_first_connect_reads_every_writer() {
+    let none = listed(&[]);
+    let mut w = DirWatch::new();
+    w.connecting();
+    assert!(w.connected(&none).is_empty(), "no list yet: nothing read");
+    assert!(w.settled(&none).is_empty());
+    assert!(w.replay_end(&none).is_empty());
+    let l = listed(&[A, B]);
+    assert_eq!(w.list_changed(&l).0, vec![A, B]);
+    for x in [A, B] {
+        w.done(x, true);
+    }
+    // Read once: the settle of this connect reads nothing more.
+    assert!(w.settled(&l).is_empty());
+}
+
+#[test]
+fn groups_slots_a_writer_that_wrote_before_it_was_listed_is_read_when_it_joins() {
+    let l = listed(&[A, B]);
+    let mut w = settled_watch(&l);
+    w.connecting();
+    w.connected(&l);
+    assert_eq!(w.dir(C, 4, &l), None, "not listed yet");
+    let with_c = listed(&[A, B, C]);
+    assert_eq!(w.list_changed(&with_c).0, vec![C]);
+    assert_eq!(w.seq(&C), Some(4), "its value was kept");
+    w.done(C, true);
+    assert_eq!(w.dir(C, 4, &with_c), None, "the same value: no second read");
+}
+
+#[test]
+fn groups_slots_a_writer_added_to_the_list_is_read() {
+    let l = listed(&[A]);
+    let mut w = settled_watch(&l);
+    let more = listed(&[A, B]);
+    assert_eq!(w.list_changed(&more).0, vec![B]);
+    w.done(B, true);
+    assert!(w.list_changed(&more).0.is_empty(), "read once");
+}
+
+#[test]
+fn groups_slots_disconnected_then_connected_is_a_new_connect() {
+    let l = listed(&[A, B]);
+    let mut w = settled_watch(&l);
+    w.connecting();
+    w.connected(&l);
+    assert_eq!(w.dir(A, 1, &l), Some(A));
+    w.done(A, true);
+    // Dropped, then up again with no `connecting` in between.
+    w.disconnected();
+    assert!(w.connected(&l).is_empty());
+    assert_eq!(w.settled(&l), vec![A, B], "no frame on this connect yet");
+}
+
+#[test]
+fn groups_slots_an_older_plus_gets_one_read_per_connect_and_no_more() {
+    let l = listed(&[A, B]);
+    let mut w = settled_watch(&l);
+    for _ in 0..3 {
+        w.connecting();
+        assert!(w.connected(&l).is_empty());
+        let reads = w.settled(&l);
+        assert_eq!(reads, vec![A, B], "one read of every writer");
+        for x in reads {
+            w.done(x, true);
+        }
+        assert!(w.settled(&l).is_empty(), "no repeat on the same connect");
+        assert!(w.retry(&l).is_empty());
+        w.disconnected();
+    }
+}
+
+#[test]
+fn groups_slots_an_empty_replay_reads_nothing_unchanged() {
+    let l = listed(&[A, B]);
+    let mut w = settled_watch(&l);
+    w.connecting();
+    assert!(w.connected(&l).is_empty());
+    assert!(
+        w.replay_end(&l).is_empty(),
+        "nothing ever written, nothing read"
+    );
+    assert!(w.settled(&l).is_empty(), "the marker came: no fallback");
+}

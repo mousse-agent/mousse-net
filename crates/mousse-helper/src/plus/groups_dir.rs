@@ -47,6 +47,11 @@ pub struct DirWatch {
     read_all: bool,
     /// The values replayed on this connect.
     replayed: BTreeMap<Writer, u64>,
+    /// The listed writers as last taken in whole (a read of all, or a list
+    /// change): a writer listed since is read when the list changes.
+    known: BTreeSet<Writer>,
+    /// The last `dir` value of writers not (yet) on the list.
+    unlisted: BTreeMap<Writer, u64>,
 }
 
 impl DirWatch {
@@ -62,9 +67,10 @@ impl DirWatch {
         self.replayed.clear();
     }
 
-    /// The stream dropped.
+    /// The stream dropped: the next `connected` is a new connect, whether
+    /// or not `connecting` comes first.
     pub fn disconnected(&mut self) {
-        self.connected = false;
+        self.connecting();
     }
 
     /// Whether the stream is up.
@@ -81,8 +87,7 @@ impl DirWatch {
             return Vec::new();
         }
         self.connected = true;
-        if !self.started {
-            self.started = true;
+        if !self.started && !listed.is_empty() {
             return self.all(listed);
         }
         self.retry(listed)
@@ -99,10 +104,12 @@ impl DirWatch {
 
     /// A `dir` frame: the writer to read, if any.
     pub fn dir(&mut self, writer: Writer, seq: u64, listed: &BTreeSet<Writer>) -> Option<Writer> {
+        self.saw_dir = true;
         if !listed.contains(&writer) {
+            // Kept for when it is listed (it is read then anyway).
+            self.unlisted.insert(writer, seq);
             return None;
         }
-        self.saw_dir = true;
         self.replayed.insert(writer, seq);
         if self.last.insert(writer, seq) != Some(seq) {
             self.dirty.insert(writer);
@@ -116,8 +123,7 @@ impl DirWatch {
     /// every listed writer.
     pub fn replay_end(&mut self, listed: &BTreeSet<Writer>) -> Vec<Writer> {
         self.saw_dir = true;
-        if !self.started {
-            self.started = true;
+        if !self.started && !listed.is_empty() {
             return self.all(listed);
         }
         for w in listed {
@@ -138,9 +144,23 @@ impl DirWatch {
     }
 
     /// The online-verified list changed (or went): writers that left are
-    /// forgotten and returned in `.1`; dirty ones still listed are read
-    /// again (`.0`).
+    /// forgotten and returned in `.1`; writers newly listed, and dirty ones
+    /// still listed, are read (`.0`). A list that arrives after the first
+    /// connect is all new: every writer is read.
     pub fn list_changed(&mut self, listed: &BTreeSet<Writer>) -> (Vec<Writer>, Vec<Writer>) {
+        let newly: Vec<Writer> = listed.difference(&self.known).copied().collect();
+        for w in &newly {
+            if let Some(seq) = self.unlisted.remove(w) {
+                self.last.insert(*w, seq);
+            }
+            self.dirty.insert(*w);
+        }
+        if !newly.is_empty() && newly.len() == listed.len() {
+            // Every listed writer is read: as a first connect would.
+            self.started = true;
+            self.read_all = true;
+        }
+        self.known = listed.clone();
         let gone: Vec<Writer> = self
             .last
             .keys()
@@ -181,8 +201,15 @@ impl DirWatch {
         self.last.get(writer).copied()
     }
 
+    /// Read every listed writer. With none listed (no list verified yet)
+    /// nothing counts as read: the list's arrival reads them.
     fn all(&mut self, listed: &BTreeSet<Writer>) -> Vec<Writer> {
+        if listed.is_empty() {
+            return Vec::new();
+        }
+        self.started = true;
         self.read_all = true;
+        self.known = listed.clone();
         self.dirty.extend(listed.iter().copied());
         listed.iter().copied().collect()
     }
