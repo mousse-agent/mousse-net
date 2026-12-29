@@ -1802,6 +1802,18 @@ fn fresh_answer(
             Ok(v)
         }
         Err(Failure::NotLinked) => Ok(json!({"state": "none", "account": known, "link": link})),
+        // Plus refused the request itself (`400 invalid`): unavailable,
+        // and only the code is logged.
+        Err(Failure::Plus(e)) if e.status == 400 => {
+            applog::line(format!(
+                "account.groups.list fresh: Plus answered {}",
+                e.code
+            ));
+            Err(Failure::local(
+                "unavailable",
+                format!("Plus answered {}", e.code),
+            ))
+        }
         Err(e) => match e.local_code() {
             Some(state @ ("key_changed" | "expired")) => {
                 Ok(json!({"state": state, "account": known, "link": link}))
@@ -3594,6 +3606,18 @@ mod tests {
             proof: vec![4, 5, 6],
             proved_at: 499,
         }
+    }
+
+    #[test]
+    fn groups_slots_a_fresh_request_plus_refuses_is_unavailable() {
+        let invalid = Failure::Plus(super::super::proto::PlusError {
+            status: 400,
+            code: "invalid".into(),
+            retry_after: None,
+        });
+        let e = fresh_answer(Err(invalid), None, Some(1)).unwrap_err();
+        assert_eq!(e.local_code(), Some("unavailable"));
+        assert!(e.to_string().contains("invalid"));
     }
 
     #[test]

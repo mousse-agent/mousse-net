@@ -639,8 +639,9 @@ pub const DEVICES_FRESH_KEY: u64 = 4;
 /// challenge (`mousse-plus-fresh-v1` envelope bytes; Plus draft).
 pub const DEVICES_FRESH_ANSWER_KEY: u64 = 2;
 
-/// `POST /v1/account/devices` bound to `challenge`: `{4: challenge}`, no
-/// order and no wait.
+/// `POST /v1/account/devices` bound to `challenge`: `{4: challenge}` and
+/// nothing else. Plus refuses keys 1 to 3 (order, wait) beside it with
+/// `400 invalid`, so they are never sent here.
 pub fn fresh_devices_request(challenge: &[u8; 32]) -> Vec<u8> {
     map(vec![(DEVICES_FRESH_KEY, bytes(challenge))])
 }

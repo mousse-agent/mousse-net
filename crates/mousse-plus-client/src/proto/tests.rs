@@ -625,4 +625,10 @@ fn the_devices_request_is_unchanged_and_only_the_fresh_one_carries_a_challenge()
     let mut fresh = vec![0xa1, 0x04, 0x58, 0x20];
     fresh.extend_from_slice(&[9; 32]);
     assert_eq!(fresh_devices_request(&[9; 32]), fresh);
+    // With the challenge, the order and the wait (keys 1 to 3) are never
+    // sent: Plus refuses them together (`400 invalid`).
+    let mut only = Fields::decode(&fresh_devices_request(&[9; 32])).unwrap();
+    assert!(only.optional(1).is_none() && only.optional(2).is_none() && only.optional(3).is_none());
+    assert_eq!(only.bytes(DEVICES_FRESH_KEY).unwrap(), vec![9; 32]);
+    only.finish().unwrap();
 }
