@@ -40,6 +40,11 @@
 //!   `rate_limited` one retry runs at `retry_after`; its outcome arrives as
 //!   the event `groups.slots.published` with the reply's fields (or
 //!   `error`), and it is never retried again. A newer publish cancels it.
+//! - Event `groups.slots.changed {writer, seq, account, link}`: the
+//!   helper read that writer's slots after Plus's account event stream said
+//!   they changed (`dir` frames, mousse-plus#260 draft; `seq` is `null`
+//!   when the read came from a connect with no frames). `groups.slots.read`
+//!   then answers from what was read. See [`watch_dir`].
 //! - `groups.slots.read {writers?: [endpoint]}` → `{writers: [{endpoint,
 //!   identity, state: "ok" | "incomplete" | "none", sequence, generation,
 //!   entries: [{group, member, descriptor, tag_key, ticket: {id,
@@ -477,5 +482,161 @@ async fn read(
             "link": u.gen,
         }),
         Err(e) => slot_error(&e, &u),
+    }
+}
+
+/// How long a connect may go without any `dir` frame (a writer's, or the
+/// end of the replay) before every listed writer is read once: only an
+/// older Plus sends none. One sleep per connect, cancelled by any frame.
+const DIR_SETTLE: Duration = Duration::from_secs(3);
+
+type Sleep = Pin<Box<tokio::time::Sleep>>;
+
+/// The writers of the online-verified list this computer reads, with the
+/// account tag; empty when there is no such list.
+fn listed(
+    shared: &Shared,
+    account: &Account,
+    plus: &Plus,
+) -> std::collections::BTreeSet<[u8; ID_LEN]> {
+    under(shared, account, plus)
+        .map(|u| u.view.computers.iter().map(|m| m.endpoint.0).collect())
+        .unwrap_or_default()
+}
+
+/// Read Groups slots when Plus's account event stream says a writer's
+/// changed, on connects and on list changes ([`crate::plus::groups_dir`]),
+/// for the helper's life. No timer repeats anything: one settle sleep per
+/// connect, and one retry after `rate_limited`.
+pub async fn watch_dir(shared: Arc<Shared>) {
+    use crate::plus::groups::StreamSignal;
+    use crate::plus::groups_dir::{changed_event, DirWatch};
+    use mousse_plus_client::events::{DirFrame, GroupsStreamState};
+    use tokio::sync::broadcast::error::RecvError;
+
+    let (Some(account), Some(plus)) = (
+        shared.engine.account().cloned(),
+        shared.engine.plus().cloned(),
+    ) else {
+        return;
+    };
+    let mut signals = shared.engine.groups_signals();
+    let mut lists = account.list_changes();
+    let mut watch = DirWatch::new();
+    let mut gen = plus.link_generation();
+    let mut settle: Option<Sleep> = None;
+    let mut retry: Option<Sleep> = None;
+    loop {
+        let mut retried = false;
+        let reads = tokio::select! {
+            s = signals.recv() => match s {
+                Ok((g, signal)) => {
+                    let now = plus.link_generation();
+                    if now != Some(g) {
+                        // From a stream of another link: nothing.
+                        continue;
+                    }
+                    if gen != now {
+                        // Our own new link or account: start over.
+                        (watch, gen, settle, retry) = (DirWatch::new(), now, None, None);
+                    }
+                    let l = listed(&shared, &account, &plus);
+                    match signal {
+                        StreamSignal::State(GroupsStreamState::Connecting) => {
+                            watch.connecting();
+                            Vec::new()
+                        }
+                        StreamSignal::State(GroupsStreamState::Connected) => {
+                            if !watch.is_connected() {
+                                settle = Some(Box::pin(tokio::time::sleep(DIR_SETTLE)));
+                            }
+                            watch.connected(&l)
+                        }
+                        StreamSignal::State(_) => {
+                            watch.disconnected();
+                            settle = None;
+                            Vec::new()
+                        }
+                        // Any `dir` frame on a connect: Plus serves them, no
+                        // fallback read of every writer.
+                        StreamSignal::Dir(DirFrame::Writer(c)) => {
+                            settle = None;
+                            watch.dir(c.writer, c.seq, &l).into_iter().collect()
+                        }
+                        StreamSignal::Dir(DirFrame::ReplayEnd) => {
+                            settle = None;
+                            watch.replay_end(&l)
+                        }
+                    }
+                }
+                Err(RecvError::Lagged(_)) => watch.lagged(&listed(&shared, &account, &plus)),
+                Err(RecvError::Closed) => return,
+            },
+            changed = lists.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                if gen != plus.link_generation() {
+                    (watch, gen, settle, retry) = (DirWatch::new(), plus.link_generation(), None, None);
+                }
+                let (reads, gone) = watch.list_changed(&listed(&shared, &account, &plus));
+                account.groups.drop_writers(&gone).await;
+                reads
+            }
+            () = async { settle.as_mut().expect("guarded").await }, if settle.is_some() => {
+                settle = None;
+                watch.settled(&listed(&shared, &account, &plus))
+            }
+            () = async { retry.as_mut().expect("guarded").await }, if retry.is_some() => {
+                retry = None;
+                retried = true;
+                watch.retry(&listed(&shared, &account, &plus))
+            }
+        };
+        if reads.is_empty() || plus.link_generation() != gen {
+            continue;
+        }
+        let u = match under(&shared, &account, &plus) {
+            Ok(u) => u,
+            // No list in force: nothing is read, the writers stay dirty.
+            Err(_) => continue,
+        };
+        let still = || plus.link_generation() == u.gen && plus.endpoint_id() == Some(u.link);
+        let dir = PlusDir {
+            plus: &plus,
+            link: u.link,
+            still: &still,
+        };
+        let run = Run {
+            dir: &dir,
+            view: &u.view,
+            agreement: &u.agreement,
+            link: u.link,
+            key: &u.key,
+            still: &still,
+        };
+        let ids: Vec<EndpointId> = reads.iter().copied().map(EndpointId).collect();
+        let answer = account.groups.read(&run, Some(&ids)).await;
+        if plus.link_generation() != gen {
+            // Unlinked or switched meanwhile: the result is the old link's.
+            continue;
+        }
+        match answer {
+            Ok(results) => {
+                for r in results {
+                    let ok = r.state != crate::plus::groups_slots::ReadState::Incomplete;
+                    let w = r.writer.endpoint.0;
+                    watch.done(w, ok);
+                    if ok {
+                        shared.event(changed_event(&w, watch.seq(&w), &u.tag, u.gen));
+                    }
+                }
+            }
+            Err(GroupsError::RateLimited(after)) if !retried => {
+                retry = Some(Box::pin(tokio::time::sleep(Duration::from_secs(after))));
+            }
+            // Kept dirty: read again on the next trigger.
+            Err(_) => {}
+        }
     }
 }

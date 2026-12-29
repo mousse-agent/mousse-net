@@ -42,6 +42,12 @@ pub const DEFAULT_STEADY_AFTER: Duration = Duration::from_secs(60);
 pub enum AccountEvent {
     /// `{1: "groups", 2: seq}`
     Groups { seq: u64 },
+    /// `{1: "dir", 2: seq, 3: writer}` (Plus draft, mousse-plus#260): the
+    /// change counter of one writer's Groups slots for this reader.
+    Dir { seq: u64, writer: [u8; 16] },
+    /// `{1: "dir", 2: 0}` with no writer: the end of the replay that opens
+    /// each stream, sent once even when no writer frame came.
+    DirEnd,
     /// `{1: "ping"}`
     Ping,
     /// `{1: "end", 2: reason}`
@@ -66,6 +72,20 @@ pub fn decode_frame(payload: &[u8]) -> Result<AccountEvent, String> {
                 .uint(2)
                 .map_err(|e| format!("missing groups seq: {e:?}"))?;
             AccountEvent::Groups { seq }
+        }
+        "dir" => {
+            let seq = f.uint(2).map_err(|e| format!("missing dir seq: {e:?}"))?;
+            match (seq, f.optional(3)) {
+                (0, None) => AccountEvent::DirEnd,
+                (0, Some(_)) => return Err("dir frame with a writer and seq 0".into()),
+                (_, Some(Value::Bytes(w))) => AccountEvent::Dir {
+                    seq,
+                    writer: w
+                        .try_into()
+                        .map_err(|_| "dir writer is not 16 bytes".to_string())?,
+                },
+                (_, _) => return Err("dir frame without a 16-byte writer".into()),
+            }
         }
         "ping" => AccountEvent::Ping,
         "end" => {
@@ -181,11 +201,29 @@ impl Default for GroupsStreamConfig {
 /// Callback receiving stream events.
 pub type EventCallback = Arc<dyn Fn(GroupsStreamEvent) + Send + Sync>;
 
+/// One `dir` frame: a writer's Groups slot change counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirChange {
+    pub writer: [u8; 16],
+    pub seq: u64,
+}
+
+/// A `dir` frame: one writer's counter, or the end of the opening replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirFrame {
+    Writer(DirChange),
+    ReplayEnd,
+}
+
+/// Callback receiving `dir` frames.
+pub type DirCallback = Arc<dyn Fn(DirFrame) + Send + Sync>;
+
 struct Gate {
     active: Mutex<bool>,
     plus: Arc<Plus>,
     binding: Binding,
     callback: EventCallback,
+    dir: Option<DirCallback>,
 }
 
 impl Gate {
@@ -195,6 +233,17 @@ impl Gate {
             return false;
         }
         (self.callback)(event);
+        true
+    }
+
+    fn emit_dir(&self, change: DirFrame) -> bool {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if !*active || !self.plus.holds(self.binding) {
+            return false;
+        }
+        if let Some(dir) = &self.dir {
+            dir(change);
+        }
         true
     }
 
@@ -242,11 +291,47 @@ impl GroupsEvents {
         Ok((handle, rx))
     }
 
+    /// [`GroupsEvents::start`], with `dir` frames on their own receiver.
+    #[allow(clippy::type_complexity)]
+    pub fn start_with_dir(
+        plus: Arc<Plus>,
+    ) -> Result<
+        (
+            Self,
+            mpsc::UnboundedReceiver<GroupsStreamEvent>,
+            mpsc::UnboundedReceiver<DirFrame>,
+        ),
+        Failure,
+    > {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (dir_tx, dir_rx) = mpsc::unbounded_channel();
+        let handle = Self::start_inner(
+            plus,
+            GroupsStreamConfig::default(),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+            Some(Arc::new(move |change| {
+                let _ = dir_tx.send(change);
+            })),
+        )?;
+        Ok((handle, rx, dir_rx))
+    }
+
     /// Start and deliver updates directly to `on_event` (phone library API).
     pub fn start_with_callback(
         plus: Arc<Plus>,
         config: GroupsStreamConfig,
         on_event: EventCallback,
+    ) -> Result<Self, Failure> {
+        Self::start_inner(plus, config, on_event, None)
+    }
+
+    fn start_inner(
+        plus: Arc<Plus>,
+        config: GroupsStreamConfig,
+        on_event: EventCallback,
+        dir: Option<DirCallback>,
     ) -> Result<Self, Failure> {
         let (binding, linked) = plus.linked()?;
         let gate = Arc::new(Gate {
@@ -254,6 +339,7 @@ impl GroupsEvents {
             plus: plus.clone(),
             binding,
             callback: on_event,
+            dir,
         });
         let (stop_tx, stop_rx) = watch::channel(false);
         let nudge = Arc::new(Notify::new());
@@ -512,6 +598,17 @@ async fn run_loop(
                         return;
                     }
                 }
+                Ok(Ok(Some(AccountEvent::Dir { seq, writer }))) => {
+                    // Activity for the silence timer, like a ping.
+                    if !gate.emit_dir(DirFrame::Writer(DirChange { writer, seq })) {
+                        return;
+                    }
+                }
+                Ok(Ok(Some(AccountEvent::DirEnd))) => {
+                    if !gate.emit_dir(DirFrame::ReplayEnd) {
+                        return;
+                    }
+                }
                 Ok(Ok(Some(AccountEvent::Ping | AccountEvent::Unknown))) => {
                     // Resets silence timeout; emits nothing.
                 }
@@ -599,6 +696,37 @@ mod tests {
         assert!(decode_frame(&[]).is_err());
         assert!(decode_frame(&vec![0xa0; FRAME_MAX + 1]).is_err());
         assert!(decode_frame(&[0xff]).is_err());
+        // dir: seq and a 16-byte writer.
+        let dir = encode_frame(vec![
+            (1, Value::Text("dir".into())),
+            (2, Value::Uint(5)),
+            (3, Value::Bytes(vec![7; 16])),
+        ]);
+        assert_eq!(
+            decode_frame(&dir[4..]).unwrap(),
+            AccountEvent::Dir {
+                seq: 5,
+                writer: [7; 16]
+            }
+        );
+        let short = encode_frame(vec![
+            (1, Value::Text("dir".into())),
+            (2, Value::Uint(5)),
+            (3, Value::Bytes(vec![7; 15])),
+        ]);
+        assert!(decode_frame(&short[4..]).is_err());
+        // The end of the replay: seq 0 and no writer.
+        let end = encode_frame(vec![(1, Value::Text("dir".into())), (2, Value::Uint(0))]);
+        assert_eq!(decode_frame(&end[4..]).unwrap(), AccountEvent::DirEnd);
+        // Seq 0 with a writer is malformed, and so is a seq with none.
+        let zero = encode_frame(vec![
+            (1, Value::Text("dir".into())),
+            (2, Value::Uint(0)),
+            (3, Value::Bytes(vec![7; 16])),
+        ]);
+        assert!(decode_frame(&zero[4..]).is_err());
+        let bare = encode_frame(vec![(1, Value::Text("dir".into())), (2, Value::Uint(4))]);
+        assert!(decode_frame(&bare[4..]).is_err());
         // groups without seq
         let bad = encode_frame(vec![(1, Value::Text("groups".into()))]);
         assert!(decode_frame(&bad[4..]).is_err());

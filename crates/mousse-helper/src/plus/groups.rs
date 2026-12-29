@@ -6,17 +6,36 @@
 
 use std::sync::{Arc, Mutex};
 
-use mousse_plus_client::events::{GroupsEvents, GroupsStreamEvent};
+use mousse_plus_client::events::{DirFrame, GroupsEvents, GroupsStreamEvent, GroupsStreamState};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::Plus;
 
+/// What the stream tells Groups slot reading (`app::groups_ops`), tagged
+/// with the link generation of the stream it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamSignal {
+    /// The stream's state changed (or a `groups` frame came).
+    State(GroupsStreamState),
+    /// A `dir` frame: a writer's counter, or the end of the opening replay.
+    Dir(DirFrame),
+}
+
 /// Handle held by [`crate::engine::Engine`] so `plus.groups.nudge` can wake the
 /// currently active stream.
-#[derive(Default)]
 pub struct GroupsController {
     active: Mutex<Option<(u64, Arc<GroupsEvents>)>>,
+    signals: tokio::sync::broadcast::Sender<(u64, StreamSignal)>,
+}
+
+impl Default for GroupsController {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(None),
+            signals: tokio::sync::broadcast::channel(256).0,
+        }
+    }
 }
 
 impl GroupsController {
@@ -33,6 +52,17 @@ impl GroupsController {
             true
         } else {
             false
+        }
+    }
+
+    /// The stream's signals from now on, each with its link generation.
+    pub fn signals(&self) -> tokio::sync::broadcast::Receiver<(u64, StreamSignal)> {
+        self.signals.subscribe()
+    }
+
+    fn signal(&self, gen: Option<u64>, signal: StreamSignal) {
+        if let Some(gen) = gen {
+            let _ = self.signals.send((gen, signal));
         }
     }
 
@@ -79,30 +109,39 @@ pub async fn run(
     let mut link_rx = plus.link_watch();
     let mut current_gen: Option<u64> = None;
     let mut current_rx: Option<mpsc::UnboundedReceiver<GroupsStreamEvent>> = None;
+    let mut dir_rx: Option<mpsc::UnboundedReceiver<DirFrame>> = None;
 
-    let sync_link =
-        |controller: &Arc<GroupsController>,
-         plus: &Arc<Plus>,
-         current_gen: &mut Option<u64>,
-         current_rx: &mut Option<mpsc::UnboundedReceiver<GroupsStreamEvent>>| {
-            let next = plus.link_generation();
-            if next == *current_gen {
-                return;
+    let sync_link = |controller: &Arc<GroupsController>,
+                     plus: &Arc<Plus>,
+                     current_gen: &mut Option<u64>,
+                     current_rx: &mut Option<mpsc::UnboundedReceiver<GroupsStreamEvent>>,
+                     dir_rx: &mut Option<mpsc::UnboundedReceiver<DirFrame>>| {
+        let next = plus.link_generation();
+        if next == *current_gen {
+            return;
+        }
+        // End the old stream first and drop its receiver so nothing from it
+        // can be sent after a link change or unlink.
+        controller.stop_active();
+        *current_rx = None;
+        *dir_rx = None;
+        *current_gen = next;
+        if let Some(gen) = next {
+            if let Ok((handle, rx, dirs)) = GroupsEvents::start_with_dir(plus.clone()) {
+                controller.set(gen, Arc::new(handle));
+                *current_rx = Some(rx);
+                *dir_rx = Some(dirs);
             }
-            // End the old stream first and drop its receiver so nothing from it
-            // can be sent after a link change or unlink.
-            controller.stop_active();
-            *current_rx = None;
-            *current_gen = next;
-            if let Some(gen) = next {
-                if let Ok((handle, rx)) = GroupsEvents::start(plus.clone()) {
-                    controller.set(gen, Arc::new(handle));
-                    *current_rx = Some(rx);
-                }
-            }
-        };
+        }
+    };
 
-    sync_link(&controller, &plus, &mut current_gen, &mut current_rx);
+    sync_link(
+        &controller,
+        &plus,
+        &mut current_gen,
+        &mut current_rx,
+        &mut dir_rx,
+    );
 
     loop {
         if let Some(rx) = current_rx.as_mut() {
@@ -112,13 +151,14 @@ pub async fn run(
                         controller.stop_active();
                         return;
                     }
-                    sync_link(&controller, &plus, &mut current_gen, &mut current_rx);
+                    sync_link(&controller, &plus, &mut current_gen, &mut current_rx, &mut dir_rx);
                 }
                 maybe_ev = rx.recv() => {
                     match maybe_ev {
                         Some(ev) => {
                             // Double-check the stream's link is still current before forwarding.
                             if plus.link_generation() == current_gen {
+                                controller.signal(current_gen, StreamSignal::State(ev.state));
                                 let _ = events.send(event_json(ev));
                             }
                         }
@@ -126,7 +166,18 @@ pub async fn run(
                             // Stream ended (e.g. revoked). Drop receiver and wait for next link.
                             controller.stop_active();
                             current_rx = None;
+                            dir_rx = None;
                         }
+                    }
+                }
+                Some(change) = async {
+                    match dir_rx.as_mut() {
+                        Some(d) => d.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if plus.link_generation() == current_gen {
+                        controller.signal(current_gen, StreamSignal::Dir(change));
                     }
                 }
             }
@@ -135,7 +186,13 @@ pub async fn run(
                 controller.stop_active();
                 return;
             }
-            sync_link(&controller, &plus, &mut current_gen, &mut current_rx);
+            sync_link(
+                &controller,
+                &plus,
+                &mut current_gen,
+                &mut current_rx,
+                &mut dir_rx,
+            );
         }
     }
 }

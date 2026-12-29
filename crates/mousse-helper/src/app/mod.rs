@@ -560,6 +560,7 @@ impl App {
         tokio::spawn(changes::forward_renewals(shared.clone()));
         tokio::spawn(watch_served(shared.clone()));
         tokio::spawn(engine_ops::forward_asks(shared.clone()));
+        tokio::spawn(groups_ops::watch_dir(shared.clone()));
         // Phase 4's mailbox reads pair secrets and the manifest from here.
         shared
             .engine
