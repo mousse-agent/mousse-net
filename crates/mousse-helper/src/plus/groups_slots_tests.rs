@@ -867,3 +867,63 @@ async fn groups_slots_secrets_never_reach_errors_logs_or_debug() {
         }
     }
 }
+
+/// The directory over the wire: Plus's own stand-in (`dir/put`, `dir/get`,
+/// `dir/delete`, its slot allowance and its `429`).
+#[tokio::test]
+async fn groups_slots_publish_and_read_over_the_plus_stand_in() {
+    let standin = super::super::plus_standin::PlusStandIn::start();
+    let folder = super::super::tests::temp_dir("groups-wire");
+    let (plus, _events) = super::super::tests::linked(&standin, &folder).await;
+    let link = plus.endpoint_id().unwrap();
+    let still = || plus.endpoint_id() == Some(link);
+    let dir = PlusDir {
+        plus: &plus,
+        link,
+        still: &still,
+    };
+    let w = World::new();
+    let view = w.view(&w.a);
+    let slots = Slots::in_dir(&folder);
+    let run = Run {
+        dir: &dir,
+        view: &view,
+        agreement: &w.a.agreement,
+        link,
+        key: &[3; 32],
+        still: &still,
+    };
+    let p = slots.publish(&run, entries(3), &[]).await.unwrap();
+    let read_b = || async {
+        let (mut state, mut cache) = (State::default(), BTreeMap::new());
+        let mut save = |_: &State| Ok(());
+        let view = w.view(&w.b);
+        read(
+            &dir,
+            &view,
+            &w.b.agreement,
+            &mut state,
+            &mut cache,
+            &mut save,
+            None,
+        )
+        .await
+        .unwrap()
+    };
+    let reads = read_b().await;
+    assert_eq!(from(&reads, &w.a).state, ReadState::Ok);
+    assert_eq!(read_tickets(from(&reads, &w.a)), tickets_for(&p, &w.b));
+    assert_eq!(from(&reads, &w.c).state, ReadState::None, "C wrote nothing");
+
+    standin.rate_limit_next("/v1/dir/put", Some(9), 9);
+    let e = slots.publish(&run, entries(4), &[]).await.unwrap_err();
+    assert_eq!(e, GroupsError::RateLimited(9));
+
+    // A book larger than the stand-in's slot allowance per endpoint.
+    let e = slots.publish(&run, entries(2000), &[]).await.unwrap_err();
+    assert_eq!(e, GroupsError::Quota);
+    let reads = read_b().await;
+    assert_eq!(from(&reads, &w.a).state, ReadState::Ok);
+    assert_eq!(from(&reads, &w.a).entries.len(), 3, "the old book is whole");
+    let _ = std::fs::remove_dir_all(folder);
+}
