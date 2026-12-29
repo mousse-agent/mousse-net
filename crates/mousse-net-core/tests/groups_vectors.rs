@@ -132,3 +132,39 @@ fn plus_fresh_proof_verifies_and_rebuilds_byte_for_byte() {
     )
     .is_err());
 }
+
+#[test]
+fn a_listed_computer_and_its_binding_verify_for_a_groups_server() {
+    use mousse_net_core::account::{verify_list_for_account, AccountId};
+    use mousse_net_core::groups_device::{verify_groups_device, GroupsDeviceError};
+    use mousse_net_core::identity::PublicKey;
+
+    let v = load();
+    let d = &v["groupsDevice"];
+    let chain: Vec<Vec<u8>> = d["chain"].as_array().unwrap().iter().map(hex).collect();
+    let pin = KeyPin::first_use(&chain).unwrap();
+    let account = AccountId(fixed(&d["account"]));
+    let now = UnixTime(d["now"].as_u64().unwrap());
+    let skew = d["skewSecs"].as_u64().unwrap();
+    let list = verify_list_for_account(&hex(&d["listEnvelope"]), &pin, account, None, now, skew)
+        .expect("the vector's list verifies");
+    let group: [u8; 16] = fixed(&d["group"]);
+    let device_key = PublicKey::from_sec1(&hex(&d["deviceKey"])).unwrap();
+    let binding = hex(&d["bindingEnvelope"]);
+    let got = verify_groups_device(&binding, &list, &group, &device_key).expect("binding verifies");
+    assert_eq!(got.endpoint, EndpointId(fixed(&d["endpoint"])));
+    assert_eq!(
+        got.identity.as_bytes().to_vec(),
+        hex(&d["identityPublicKey"])
+    );
+    // The same binding for another Group or device key is refused.
+    assert_eq!(
+        verify_groups_device(&binding, &list, &[0; 16], &device_key),
+        Err(GroupsDeviceError::Group)
+    );
+    let other_key = PublicKey::from_sec1(&hex(&d["accountPublicKey"])).unwrap();
+    assert_eq!(
+        verify_groups_device(&binding, &list, &group, &other_key),
+        Err(GroupsDeviceError::DeviceKey)
+    );
+}
