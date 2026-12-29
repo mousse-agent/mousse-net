@@ -8,13 +8,24 @@
 //! ticket ids and secrets are hex; descriptors, tag keys, keys and signed
 //! records are base64url without padding.
 //!
-//! - `account.groups.list {}` → `{state: "ok", list, chain: [key…],
-//!   not_after, order: {epoch, sequence}, verified_online_at, account,
-//!   link}`, or `{state: "none" | "expired" | "key_changed", account,
-//!   link}`. `ok` only for a list this helper verified online from Plus in
-//!   this run while `now <= not_after`; after a restart, `none` until Plus
-//!   answers, and while account access is off. Events: `account.groups.list {state: "expiring", not_after}`
-//!   then `{state: "expired"}` (`crate::plus::account`).
+//! - `account.groups.list {fresh?}` → `{state: "ok", list, chain: [key…],
+//!   not_after, issued_at, order: {epoch, sequence}, fresh: true,
+//!   verified_online_at, account, link}`, or `{state: "none" | "expired" |
+//!   "key_changed", account, link}`. With `fresh` (a Groups server's
+//!   32-byte challenge, hex; otherwise `invalid_challenge`) the list is
+//!   fetched from Plus now, bound to the challenge: `ok` adds
+//!   `fresh_envelope` (Plus's signed `mousse-plus-fresh-v1` proof), its
+//!   `issued_at` is when Plus answered and `list_issued_at` the list's own.
+//!   A missing or wrong proof, or Plus not answering, is `unavailable`:
+//!   never the list in memory. Concurrent requests for one challenge share
+//!   one fetch.
+//!   Without it: `ok` only for a list this helper verified online from
+//!   Plus in this run while `now <= not_after`; after a restart, `none`
+//!   until Plus answers, and while account access is off. Events:
+//!   `account.groups.list {state: "expiring", not_after}` then `{state:
+//!   "expired"}` (`crate::plus::account`). Events carry `account`, `link`
+//!   and that state only: no Group or member id, descriptor, ticket or tag
+//!   data, in events or log lines.
 //! - `account.groups.bind {group, device_key}` (P-256 SEC1, 65 bytes) →
 //!   `{binding, account, link}`: the `mousse-account-groups-device-v1`
 //!   record signed by this computer's identity key. `no_account` when not
@@ -82,9 +93,33 @@ pub fn on_request(shared: &Arc<Shared>, id: Value, op: &str, map: &Map<String, V
     match op {
         "account.groups.bind" => shared.event(bind(shared, &account, &plus, &id, map)),
         "account.groups.list" => {
+            // A Groups server's one-time challenge: 32 bytes, hex.
+            let fresh = match map.get("fresh") {
+                None => None,
+                Some(v) => match id_n::<32>(Some(v)) {
+                    Some(c) => Some(c),
+                    None => {
+                        let known = account.ids().map(|(a, _)| account_tag(&a));
+                        return shared.event(failed(
+                            &id,
+                            "invalid_challenge",
+                            "fresh is a 32-byte challenge in hex",
+                            known,
+                            plus.link_generation(),
+                        ));
+                    }
+                },
+            };
             let shared = shared.clone();
             tokio::spawn(async move {
-                let out = match account.groups_list(&shared.engine, &plus).await {
+                let answer = if let Some(challenge) = fresh {
+                    account
+                        .groups_list_fresh(&shared.engine, &plus, challenge)
+                        .await
+                } else {
+                    account.groups_list(&shared.engine, &plus).await
+                };
+                let out = match answer {
                     Ok(mut v) => {
                         v["re"] = id;
                         v
@@ -148,8 +183,12 @@ fn bad_request(id: &Value, why: &str, account: &Account, plus: &Plus) -> Value {
     failed(id, "bad_request", why, known, plus.link_generation())
 }
 
-fn id16(v: Option<&Value>) -> Option<[u8; ID_LEN]> {
+fn id_n<const N: usize>(v: Option<&Value>) -> Option<[u8; N]> {
     unhex(v?.as_str()?).ok()?.try_into().ok()
+}
+
+fn id16(v: Option<&Value>) -> Option<[u8; ID_LEN]> {
+    id_n(v)
 }
 
 /// base64url without padding; `None` for anything else.

@@ -122,6 +122,30 @@ impl Plus {
             .await
     }
 
+    /// `POST /v1/account/devices` bound to a Groups server's `challenge`,
+    /// for `endpoint` only, while `still` holds: the list, and Plus's proof
+    /// that it answered that challenge (`None` when Plus sent none).
+    pub async fn account_devices_fresh_for(
+        &self,
+        endpoint: [u8; 16],
+        still: Gate<'_>,
+        challenge: &[u8; 32],
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>), Failure> {
+        let body = proto::fresh_devices_request(challenge);
+        let answer = self
+            .bearer_bound(
+                "/v1/account/devices",
+                Some(&body),
+                ACCOUNT_MINOR,
+                Duration::ZERO,
+                Some((endpoint, still)),
+                Replay::Safe,
+            )
+            .await?;
+        let proof = answer.bytes(proto::DEVICES_FRESH_ANSWER_KEY).ok();
+        Ok((answer.bytes(1)?, proof))
+    }
+
     async fn devices(
         &self,
         bound: Option<([u8; 16], Gate<'_>)>,

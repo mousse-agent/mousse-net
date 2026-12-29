@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mousse_net_core::account::fresh::{verify_fresh, CHALLENGE_LEN};
 use mousse_net_core::account::{
     caller_key, pair_secret, verify_approval, verify_list, AccountId, AccountKind, AgreementKey,
     Approval, ChainError, EndpointId, KeyPin, Last, ListError, Me, MemberStatement, Order,
@@ -513,6 +514,26 @@ pub struct Account {
     list_timer: Mutex<Option<(u64, tokio::task::AbortHandle)>>,
     /// Groups slots (`groups.slots.*`), kept per link.
     pub groups: super::groups_slots::Slots,
+    /// The last `account.groups.list {fresh: true}` fetch, shared with the
+    /// requests that waited for it ([`Account::coalesced`]).
+    #[allow(clippy::type_complexity)]
+    fresh: tokio::sync::Mutex<Option<([u8; CHALLENGE_LEN], Result<FreshList, Failure>)>>,
+    /// How many such fetches have finished.
+    fresh_done: std::sync::atomic::AtomicU64,
+}
+
+/// A device list fetched from Plus and verified just now, for
+/// `account.groups.list {fresh: true}`. Never kept as the online list.
+#[derive(Clone)]
+pub(crate) struct FreshList {
+    account: AccountId,
+    list: VerifiedList,
+    bytes: Vec<u8>,
+    chain: Vec<Vec<u8>>,
+    verified_at: u64,
+    /// Plus's `mousse-plus-fresh-v1` proof, and when it signed it.
+    proof: Vec<u8>,
+    proved_at: u64,
 }
 
 /// A device list this helper verified online from Plus in this run.
@@ -625,6 +646,8 @@ impl Account {
             chain: Mutex::new(None),
             list_timer: Mutex::new(None),
             groups: super::groups_slots::Slots::in_dir(dir),
+            fresh: tokio::sync::Mutex::new(None),
+            fresh_done: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -753,8 +776,11 @@ impl Account {
         }
     }
 
-    /// The online list, its chain and its timer go.
+    /// The online list, its chain, the last fresh fetch and the timer go.
     fn drop_online(&self) {
+        if let Ok(mut last) = self.fresh.try_lock() {
+            *last = None;
+        }
         *self.online.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.chain.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some((_, t)) = self
@@ -806,16 +832,114 @@ impl Account {
             return Ok(json!({"state": "expired", "account": account, "link": link}));
         }
         let chain = self.groups_chain(plus, &o).await?;
-        Ok(json!({
-            "state": "ok",
-            "list": super::client::base64url(&o.bytes),
-            "chain": chain.iter().map(|k| super::client::base64url(k)).collect::<Vec<_>>(),
-            "not_after": o.list.not_after.0,
-            "order": {"epoch": o.list.order.epoch, "sequence": o.list.order.sequence},
-            "verified_online_at": o.verified_at,
-            "account": account,
-            "link": link,
-        }))
+        Ok(ok_list(
+            &o.list,
+            &o.bytes,
+            &chain,
+            o.verified_at,
+            account,
+            link,
+        ))
+    }
+
+    /// `account.groups.list {fresh: challenge}`: the list Plus serves now
+    /// for a Groups server's one-time `challenge`, checked as the account
+    /// task checks one (pin and chain, order, this computer named), with
+    /// Plus's proof that it answered that challenge for this endpoint and
+    /// that list ([`verify_fresh`]). A missing or mismatched proof is a
+    /// failure (`unavailable`), never the list in memory. Concurrent
+    /// requests for the same challenge share one fetch; nothing is retried.
+    pub async fn groups_list_fresh(
+        &self,
+        engine: &Engine,
+        plus: &Plus,
+        challenge: [u8; CHALLENGE_LEN],
+    ) -> Result<Json, Failure> {
+        let link = plus.link_generation();
+        let known = self.ids();
+        let tag = known.map(|(a, _)| super::groups_slots::account_tag(&a));
+        let (Some((account, endpoint)), true) = (known, plus.is_linked()) else {
+            return Ok(json!({"state": "none", "account": tag, "link": link}));
+        };
+        let gen = self.link_gen.load(Ordering::SeqCst);
+        let still = || plus.endpoint_id() == Some(endpoint.0) && plus.link_generation() == link;
+        let fetched = self
+            .coalesced(challenge, || async {
+                let (bytes, proof) = plus
+                    .account_devices_fresh_for(endpoint.0, &still, &challenge)
+                    .await?;
+                let chain = plus.account_keys().await?;
+                let now = engine.clock.now();
+                let me = Me {
+                    account,
+                    endpoint,
+                    identity: engine.signer.public_key(),
+                    agreement: self.agreement()?.public_key(),
+                    kind: AccountKind::Computer,
+                };
+                let Pin::Pinned { key } = self.snapshot().pin else {
+                    return Err(Failure::local("account_state", "no account key is pinned"));
+                };
+                let pin = pin_key(&key)
+                    .map_err(|why| Failure::local("account_state", why))?
+                    .advance(&chain)
+                    .map_err(|e| match e {
+                        ChainError::KeyChanged => Failure::local("key_changed", e.to_string()),
+                        e => Failure::Bad(e.to_string()),
+                    })?;
+                let last = last_of(&self.snapshot());
+                let list = self
+                    .check_list(&bytes, &pin, &me, last.as_ref(), now)
+                    .map_err(|e| match e {
+                        ListError::Expired => Failure::local("expired", e.to_string()),
+                        e => Failure::Bad(format!("device list refused: {e}")),
+                    })?;
+                let proof = proof.ok_or_else(|| Failure::Bad("Plus sent no fresh proof".into()))?;
+                let proved_at =
+                    verify_fresh(&proof, &bytes, &challenge, &pin, endpoint, now, skew())
+                        .map_err(|e| Failure::Bad(e.to_string()))?;
+                if !still() || self.link_gen.load(Ordering::SeqCst) != gen {
+                    return Err(Failure::NotLinked);
+                }
+                Ok(FreshList {
+                    account,
+                    list,
+                    bytes,
+                    chain,
+                    verified_at: now.0,
+                    proof,
+                    proved_at: proved_at.0,
+                })
+            })
+            .await;
+        fresh_answer(fetched, tag, link)
+    }
+
+    /// Run `fetch`, unless a fetch for the same `challenge` that finished
+    /// while this request waited for the lock answers it already:
+    /// concurrent requests for one challenge share one fetch.
+    async fn coalesced<F, Fut>(
+        &self,
+        challenge: [u8; CHALLENGE_LEN],
+        fetch: F,
+    ) -> Result<FreshList, Failure>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<FreshList, Failure>>,
+    {
+        let seen = self.fresh_done.load(Ordering::SeqCst);
+        let mut last = self.fresh.lock().await;
+        if self.fresh_done.load(Ordering::SeqCst) != seen {
+            if let Some((c, shared)) = last.as_ref() {
+                if *c == challenge {
+                    return shared.clone();
+                }
+            }
+        }
+        let answer = fetch().await;
+        *last = Some((challenge, answer.clone()));
+        self.fresh_done.fetch_add(1, Ordering::SeqCst);
+        answer
     }
 
     /// The account key chain as Plus serves it, checked to follow the
@@ -1605,6 +1729,60 @@ async fn expiry_pause_for_tests() {
         while Path::new(&marker).exists() && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+}
+
+/// An `ok` answer of `account.groups.list`. `fresh` is always true: there
+/// is an `ok` only for a list verified online in this run (or, for a
+/// fresh request, just now); `issued_at` is when Plus signed it.
+fn ok_list(
+    list: &VerifiedList,
+    bytes: &[u8],
+    chain: &[Vec<u8>],
+    verified_at: u64,
+    account: String,
+    link: Option<u64>,
+) -> Json {
+    json!({
+        "state": "ok",
+        "list": super::client::base64url(bytes),
+        "chain": chain.iter().map(|k| super::client::base64url(k)).collect::<Vec<_>>(),
+        "not_after": list.not_after.0,
+        "issued_at": list.issued_at.0,
+        "order": {"epoch": list.order.epoch, "sequence": list.order.sequence},
+        "fresh": true,
+        "verified_online_at": verified_at,
+        "account": account,
+        "link": link,
+    })
+}
+
+/// The answer to a fresh fetch: `ok`, `none` once the link it was for is
+/// gone (with that link, so the answer reads as stale), `key_changed`,
+/// `expired`, or the failure (`unavailable` to the app).
+fn fresh_answer(
+    fetched: Result<FreshList, Failure>,
+    known: Option<String>,
+    link: Option<u64>,
+) -> Result<Json, Failure> {
+    match fetched {
+        Ok(f) => {
+            let account = super::groups_slots::account_tag(&f.account);
+            let mut v = ok_list(&f.list, &f.bytes, &f.chain, f.verified_at, account, link);
+            // When Plus answered the challenge; the list's own issue time
+            // stays alongside.
+            v["list_issued_at"] = v["issued_at"].take();
+            v["issued_at"] = json!(f.proved_at);
+            v["fresh_envelope"] = json!(super::client::base64url(&f.proof));
+            Ok(v)
+        }
+        Err(Failure::NotLinked) => Ok(json!({"state": "none", "account": known, "link": link})),
+        Err(e) => match e.local_code() {
+            Some(state @ ("key_changed" | "expired")) => {
+                Ok(json!({"state": state, "account": known, "link": link}))
+            }
+            _ => Err(e),
+        },
     }
 }
 
@@ -3328,6 +3506,114 @@ mod tests {
         assert!(!lost_for(&now, Some([8; 16])), "a new link is not lost");
         assert!(!lost_for(&now, None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn groups_slots_concurrent_fresh_lists_share_one_fetch() {
+        let dir = temp_dir("groups-fresh");
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = || async {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err::<FreshList, _>(Failure::Bad("no list".into()))
+        };
+        let (a, b, c) = tokio::join!(
+            account.coalesced([1; CHALLENGE_LEN], fetch),
+            account.coalesced([1; CHALLENGE_LEN], fetch),
+            account.coalesced([1; CHALLENGE_LEN], fetch)
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "one fetch for all three");
+        assert!(a.is_err() && b.is_err() && c.is_err());
+        // A request that comes after it finished fetches again.
+        let _ = account.coalesced([1; CHALLENGE_LEN], fetch).await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn groups_slots_another_challenge_is_never_answered_by_a_shared_fetch() {
+        let dir = temp_dir("groups-fresh-other");
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = || async {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err::<FreshList, _>(Failure::Bad("no list".into()))
+        };
+        let _ = tokio::join!(
+            account.coalesced([1; CHALLENGE_LEN], fetch),
+            account.coalesced([2; CHALLENGE_LEN], fetch)
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "one fetch per challenge");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fresh_list() -> FreshList {
+        FreshList {
+            account: AccountId([2; 16]),
+            list: VerifiedList {
+                order: Order {
+                    epoch: 1,
+                    sequence: 4,
+                },
+                issued_at: UnixTime(100),
+                not_after: UnixTime(9_000),
+                list_not_after: UnixTime(9_000),
+                members: Vec::new(),
+                members_digest: [0; 32],
+            },
+            bytes: vec![1, 2],
+            chain: vec![vec![3]],
+            verified_at: 500,
+            proof: vec![4, 5, 6],
+            proved_at: 499,
+        }
+    }
+
+    #[test]
+    fn groups_slots_a_fresh_answer_carries_the_proof_and_when_plus_answered() {
+        let v = fresh_answer(Ok(fresh_list()), None, Some(7)).unwrap();
+        assert_eq!(v["state"], "ok");
+        assert_eq!(v["fresh"], true);
+        assert_eq!(
+            v["fresh_envelope"],
+            super::super::client::base64url(&[4, 5, 6])
+        );
+        assert_eq!(v["issued_at"], 499, "when Plus answered the challenge");
+        assert_eq!(v["list_issued_at"], 100);
+        assert_eq!(v["verified_online_at"], 500);
+        assert_eq!(v["link"], 7);
+        // No proof, or one that does not verify: a failure, never `ok`.
+        let refused = Failure::Bad("Plus sent no fresh proof".into());
+        assert_eq!(
+            fresh_answer(Err(refused.clone()), None, Some(7)),
+            Err(refused)
+        );
+    }
+
+    #[test]
+    fn groups_slots_a_fresh_list_is_never_the_one_in_memory() {
+        // Plus down: the failure, whatever list is held.
+        let outage = Failure::Plus(super::super::proto::PlusError {
+            status: 503,
+            code: "unavailable".into(),
+            retry_after: None,
+        });
+        assert_eq!(
+            fresh_answer(Err(outage.clone()), None, Some(3)),
+            Err(outage)
+        );
+        // Unlinked meanwhile: `none`, for the link the request was for.
+        let v = fresh_answer(Err(Failure::NotLinked), Some("aa".into()), Some(3)).unwrap();
+        assert_eq!(v, json!({"state": "none", "account": "aa", "link": 3}));
+        let v = fresh_answer(
+            Err(Failure::local("key_changed", "new chain")),
+            None,
+            Some(3),
+        )
+        .unwrap();
+        assert_eq!(v["state"], "key_changed");
     }
 
     #[test]
