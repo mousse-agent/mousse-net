@@ -15,9 +15,8 @@
 //! | `spaces/ticket/v1` ‖ group ‖ member | ticket seed | ticket secret (32) |
 //!
 //! All with HKDF-SHA256 and an empty salt, like [`crate::pairmail`]. `g` and
-//! `i` are 8-byte big-endian; `group` and `member` are each a 2-byte
-//! big-endian length followed by their bytes, so no two pairs concatenate
-//! to the same input. Every info differs from the others and from the
+//! `i` are 8-byte big-endian; `group` and `member` are the 16-byte Spaces
+//! ids, so their concatenation is unambiguous. Every info differs from the others and from the
 //! directory, mail and caller infos, so no slot of one kind opens as
 //! another.
 //!
@@ -27,10 +26,12 @@
 //! it has seen, and a chunk whose purpose, writer, generation, index or
 //! count differs from the recipient slot that pointed to it.
 //!
-//! The group, member, descriptor and tag key of a book entry are opaque
-//! here: their meaning belongs to the Groups client. Nothing caps how many
-//! entries a book holds; [`pack_book`] fills each chunk up to what one Plus
-//! slot holds.
+//! A book is one byte stream, the canonical CBOR array of its entries, cut
+//! into fragments that each fill one Plus slot once sealed ([`pack_book`]);
+//! a reader joins the fragments of a whole generation before decoding
+//! ([`read_book`]). Nothing caps how many entries a book holds or how large
+//! one entry is. The descriptor and tag key of an entry are opaque here:
+//! their meaning belongs to the Groups client.
 
 use std::fmt;
 
@@ -147,53 +148,26 @@ impl BookKey {
     }
 }
 
-/// Why a ticket could not be derived.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TicketError {
-    /// A group or member longer than 65535 bytes.
-    TooLong,
-}
-
-impl fmt::Display for TicketError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("group or member longer than 65535 bytes")
-    }
-}
-
-impl std::error::Error for TicketError {}
-
-fn ticket_info(prefix: &[u8], group: &[u8], member: &[u8]) -> Result<Vec<u8>, TicketError> {
-    let g = u16::try_from(group.len()).map_err(|_| TicketError::TooLong)?;
-    let m = u16::try_from(member.len()).map_err(|_| TicketError::TooLong)?;
-    let mut info = Vec::with_capacity(prefix.len() + 4 + group.len() + member.len());
+fn ticket_info(prefix: &[u8], group: &[u8; ID_LEN], member: &[u8; ID_LEN]) -> Vec<u8> {
+    let mut info = Vec::with_capacity(prefix.len() + 2 * ID_LEN);
     info.extend_from_slice(prefix);
-    info.extend_from_slice(&g.to_be_bytes());
     info.extend_from_slice(group);
-    info.extend_from_slice(&m.to_be_bytes());
     info.extend_from_slice(member);
-    Ok(info)
+    info
 }
 
 impl TicketSeed {
     /// The id of the writer's ticket for this reader in `(group, member)`.
-    pub fn ticket_id(
-        &self,
-        group: &[u8],
-        member: &[u8],
-    ) -> Result<[u8; TICKET_ID_LEN], TicketError> {
-        let full = expand(&self.0, &ticket_info(TICKET_ID_INFO, group, member)?);
+    pub fn ticket_id(&self, group: &[u8; ID_LEN], member: &[u8; ID_LEN]) -> [u8; TICKET_ID_LEN] {
+        let full = expand(&self.0, &ticket_info(TICKET_ID_INFO, group, member));
         let mut id = [0u8; TICKET_ID_LEN];
         id.copy_from_slice(&full[..TICKET_ID_LEN]);
-        Ok(id)
+        id
     }
 
     /// The secret of that ticket.
-    pub fn ticket_secret(
-        &self,
-        group: &[u8],
-        member: &[u8],
-    ) -> Result<Zeroizing<[u8; 32]>, TicketError> {
-        Ok(expand(&self.0, &ticket_info(TICKET_INFO, group, member)?))
+    pub fn ticket_secret(&self, group: &[u8; ID_LEN], member: &[u8; ID_LEN]) -> Zeroizing<[u8; 32]> {
+        expand(&self.0, &ticket_info(TICKET_INFO, group, member))
     }
 }
 
@@ -247,8 +221,9 @@ pub struct RecipientCheck {
 /// The contents of one chunk of a book.
 ///
 /// CBOR keys: 1 purpose, 2 version, 3 writer endpoint, 4 writer identity,
-/// 5 generation, 6 index, 7 count, 8 entries; each entry
-/// `{1: group, 2: member, 3: descriptor, 4: tag key}`.
+/// 5 generation, 6 index, 7 count, 8 fragment of the book stream. The
+/// stream is the array of entries, each `{1: group, 2: member, 3:
+/// descriptor, 4: tag key}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
     /// W.
@@ -259,17 +234,17 @@ pub struct Chunk {
     pub index: u64,
     /// How many chunks the generation has.
     pub count: u64,
-    /// The memberships it offers.
-    pub entries: Vec<Entry>,
+    /// Its part of the book stream (holds tag keys: secret).
+    pub fragment: Zeroizing<Vec<u8>>,
 }
 
 /// One membership a writer offers its readers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// The Group, opaque here.
-    pub group: Vec<u8>,
-    /// The member, opaque here.
-    pub member: Vec<u8>,
+    /// The Group's 16-byte id.
+    pub group: [u8; ID_LEN],
+    /// The member's 16-byte id.
+    pub member: [u8; ID_LEN],
     /// How to reach the Group, opaque here.
     pub descriptor: Vec<u8>,
     /// The member's tag key, opaque and secret.
@@ -413,13 +388,6 @@ impl<'a> Rec<'a> {
             identity: self.identity(identity)?,
         })
     }
-
-    fn array(&self, key: u64) -> Result<&'a [Value], FieldError> {
-        match self.get(key) {
-            Value::Array(a) => Ok(a),
-            _ => Err(FieldError::WrongType(key)),
-        }
-    }
 }
 
 fn open_tree(key: &[u8; 32], sealed: &[u8]) -> Result<Scrubbed, SlotError> {
@@ -519,20 +487,14 @@ impl Recipient {
 
 fn entry_value(e: &Entry) -> Value {
     Value::Map(vec![
-        (1, Value::Bytes(e.group.clone())),
-        (2, Value::Bytes(e.member.clone())),
+        (1, Value::Bytes(e.group.to_vec())),
+        (2, Value::Bytes(e.member.to_vec())),
         (3, Value::Bytes(e.descriptor.clone())),
         (4, Value::Bytes(e.tag_key.to_vec())),
     ])
 }
 
-fn chunk_value(
-    writer: &Party,
-    generation: u64,
-    index: u64,
-    count: u64,
-    entries: Vec<Value>,
-) -> Value {
+fn chunk_value(writer: &Party, generation: u64, index: u64, count: u64, fragment: &[u8]) -> Value {
     Value::Map(vec![
         (1, Value::Text(BOOK_PURPOSE.to_owned())),
         (2, Value::Uint(VERSION)),
@@ -541,7 +503,7 @@ fn chunk_value(
         (5, Value::Uint(generation)),
         (6, Value::Uint(index)),
         (7, Value::Uint(count)),
-        (8, Value::Array(entries)),
+        (8, Value::Bytes(fragment.to_vec())),
     ])
 }
 
@@ -553,7 +515,7 @@ impl Chunk {
             self.generation,
             self.index,
             self.count,
-            self.entries.iter().map(entry_value).collect(),
+            &self.fragment,
         ));
         seal_secret(key, nonce, &value.0)
     }
@@ -579,98 +541,85 @@ impl Chunk {
         if at != index || at >= count {
             return Err(SlotError::Index);
         }
-        let mut entries = Vec::new();
-        for item in rec.array(8)? {
-            let e = Rec::new(item, 4).map_err(|_| FieldError::Invalid(8))?;
-            let field = |k| {
-                e.bytes(k)
-                    .map(<[u8]>::to_vec)
-                    .map_err(|_| FieldError::Invalid(8))
-            };
-            entries.push(Entry {
-                group: field(1)?,
-                member: field(2)?,
-                descriptor: field(3)?,
-                tag_key: Zeroizing::new(field(4)?),
-            });
-        }
+        let fragment = Zeroizing::new(rec.bytes(8)?.to_vec());
         Ok(Self {
             writer,
             generation,
             index: at,
             count,
-            entries,
+            fragment,
         })
     }
 }
 
-/// Why a book could not be packed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PackError {
-    /// The entry at this position does not fit one slot on its own.
-    EntryTooLarge(usize),
-}
-
-impl fmt::Display for PackError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PackError::EntryTooLarge(i) => write!(f, "book entry {i} does not fit one slot"),
-        }
+/// Cut `entries` into the chunks of one generation, each filling one slot
+/// once sealed. There is no cap on how many entries a book has or how large
+/// one is: an entry larger than a slot spans chunks. An empty book has no
+/// chunks.
+pub fn pack_book(writer: &Party, generation: u64, entries: &[Entry]) -> Vec<Chunk> {
+    if entries.is_empty() {
+        return Vec::new();
     }
-}
-
-impl std::error::Error for PackError {}
-
-/// Split `entries` into the chunks of one generation, each filled up to what
-/// one slot holds once sealed. There is no cap on how many entries or chunks
-/// a book has. An empty book has no chunks.
-pub fn pack_book(
-    writer: &Party,
-    generation: u64,
-    entries: Vec<Entry>,
-) -> Result<Vec<Chunk>, PackError> {
-    // Size each chunk with index and count at their widest encoding, so the
-    // final values never make it larger.
-    let empty = cbor::encode(&chunk_value(
-        writer,
-        generation,
-        u64::MAX,
-        u64::MAX,
-        Vec::new(),
-    ))
-    .len();
-    // An array head grows from 1 to at most 9 bytes.
-    let budget = CHUNK_PLAINTEXT_MAX - empty - 8;
-    let mut groups: Vec<Vec<Entry>> = Vec::new();
-    let mut used = 0;
-    for (i, entry) in entries.into_iter().enumerate() {
-        let size = Zeroizing::new(cbor::encode_secret(&entry_value(&entry))).len();
-        if size > budget {
-            return Err(PackError::EntryTooLarge(i));
-        }
-        match groups.last_mut() {
-            Some(last) if used + size <= budget => {
-                last.push(entry);
-                used += size;
-            }
-            _ => {
-                groups.push(vec![entry]);
-                used = size;
-            }
-        }
-    }
-    let count = groups.len() as u64;
-    Ok(groups
+    let stream = Scrubbed(Value::Array(entries.iter().map(entry_value).collect()));
+    let bytes = Zeroizing::new(cbor::encode_secret(&stream.0));
+    // Size the header with index and count at their widest encoding, and the
+    // fragment's byte-string head at its widest for a slot (3 bytes), so the
+    // final values never make a chunk larger.
+    let header = cbor::encode(&chunk_value(writer, generation, u64::MAX, u64::MAX, &[])).len();
+    let fragment_max = CHUNK_PLAINTEXT_MAX - (header - 1) - 3;
+    let pieces: Vec<&[u8]> = bytes.chunks(fragment_max).collect();
+    let count = pieces.len() as u64;
+    pieces
         .into_iter()
         .enumerate()
-        .map(|(i, entries)| Chunk {
+        .map(|(i, piece)| Chunk {
             writer: *writer,
             generation,
             index: i as u64,
             count,
-            entries,
+            fragment: Zeroizing::new(piece.to_vec()),
         })
-        .collect())
+        .collect()
+}
+
+/// Open every chunk of the generation `recipient` points to, given in index
+/// order, and decode the book. The caller passes all `chunk_count` chunks;
+/// a missing one is a book still being written, read again later.
+pub fn read_book(recipient: &Recipient, sealed: &[Vec<u8>]) -> Result<Vec<Entry>, SlotError> {
+    if sealed.len() as u64 != recipient.chunk_count {
+        return Err(SlotError::Count);
+    }
+    if sealed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stream = Zeroizing::new(Vec::new());
+    for (i, s) in sealed.iter().enumerate() {
+        let chunk = Chunk::open(recipient, i as u64, s)?;
+        stream.extend_from_slice(&chunk.fragment);
+    }
+    let tree = cbor::decode_secret(&stream)
+        .map(Scrubbed)
+        .map_err(|e| SlotError::Format(FieldError::Cbor(e)))?;
+    let Value::Array(items) = &tree.0 else {
+        return Err(SlotError::Format(FieldError::WrongType(8)));
+    };
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let e = Rec::new(item, 4).map_err(|_| FieldError::Invalid(8))?;
+        let id = |k| e.fixed::<ID_LEN>(k).map_err(|_| FieldError::Invalid(8));
+        let bytes = |k| {
+            e.bytes(k)
+                .map(<[u8]>::to_vec)
+                .map_err(|_| FieldError::Invalid(8))
+        };
+        entries.push(Entry {
+            group: id(1)?,
+            member: id(2)?,
+            descriptor: bytes(3)?,
+            tag_key: Zeroizing::new(bytes(4)?),
+        });
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

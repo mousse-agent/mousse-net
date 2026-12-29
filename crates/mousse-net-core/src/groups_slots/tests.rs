@@ -53,10 +53,16 @@ fn pair(writer: &Computer, reader: &Computer, as_reader: bool) -> PairSecret {
     pair_secret(own, &writer.statement, &reader.statement).unwrap()
 }
 
+fn id(tag: u8, n: u32) -> [u8; ID_LEN] {
+    let mut out = [tag; ID_LEN];
+    out[..4].copy_from_slice(&n.to_be_bytes());
+    out
+}
+
 fn entry(n: u32) -> Entry {
     Entry {
-        group: format!("group-{n}").into_bytes(),
-        member: format!("member-{n}").into_bytes(),
+        group: id(0x47, n),
+        member: id(0x4d, n),
         descriptor: vec![0xd0; 190], // about 250 bytes per entry, as §6 sizes it
         tag_key: Zeroizing::new(vec![n as u8; 32]),
     }
@@ -119,12 +125,12 @@ fn every_info_gives_its_own_value() {
         book.chunk_id(0, 1),
         book.chunk_id(1, 0),
         *book.chunk_key(),
-        *seed.ticket_secret(b"g", b"m").unwrap(),
-        *seed.ticket_secret(b"g", b"m2").unwrap(),
+        *seed.ticket_secret(&id(1, 0), &id(2, 0)),
+        *seed.ticket_secret(&id(1, 0), &id(2, 1)),
     ];
-    let mut id = [0u8; 32];
-    id[..16].copy_from_slice(&seed.ticket_id(b"g", b"m").unwrap());
-    values.push(id);
+    let mut ticket = [0u8; 32];
+    ticket[..16].copy_from_slice(&seed.ticket_id(&id(1, 0), &id(2, 0)));
+    values.push(ticket);
     for (i, a) in values.iter().enumerate() {
         for b in &values[i + 1..] {
             assert_ne!(a, b);
@@ -133,26 +139,24 @@ fn every_info_gives_its_own_value() {
 }
 
 #[test]
-fn ticket_inputs_are_length_prefixed() {
+fn tickets_follow_the_contract_with_plain_concatenation() {
+    // §6: id = first 16 bytes of HKDF(seed, "spaces/ticket-id/v1" ‖ group ‖
+    // member), secret = HKDF(seed, "spaces/ticket/v1" ‖ group ‖ member).
     let seed = TicketSeed::from_bytes([3; 32]);
-    // "ab" ‖ "c" and "a" ‖ "bc" concatenate alike; the ids must not.
+    let (g, m) = (id(1, 7), id(2, 9));
+    let hk = Hkdf::<Sha256>::new(None, &[3u8; 32]);
+    let mut full = [0u8; 32];
+    hk.expand(&[&b"spaces/ticket-id/v1"[..], &g[..], &m[..]].concat(), &mut full)
+        .unwrap();
+    assert_eq!(seed.ticket_id(&g, &m), full[..16]);
+    hk.expand(&[&b"spaces/ticket/v1"[..], &g[..], &m[..]].concat(), &mut full)
+        .unwrap();
+    assert_eq!(*seed.ticket_secret(&g, &m), full);
+    // Group and member are not interchangeable, and seeds differ.
+    assert_ne!(seed.ticket_id(&g, &m), seed.ticket_id(&m, &g));
     assert_ne!(
-        seed.ticket_id(b"ab", b"c").unwrap(),
-        seed.ticket_id(b"a", b"bc").unwrap()
-    );
-    assert_eq!(
-        seed.ticket_id(b"g", b"m").unwrap(),
-        seed.ticket_id(b"g", b"m").unwrap()
-    );
-    assert_ne!(
-        seed.ticket_id(b"g", b"m").unwrap(),
-        TicketSeed::from_bytes([4; 32])
-            .ticket_id(b"g", b"m")
-            .unwrap()
-    );
-    assert_eq!(
-        seed.ticket_id(&vec![0; 65_536], b"m"),
-        Err(TicketError::TooLong)
+        seed.ticket_id(&g, &m),
+        TicketSeed::from_bytes([4; 32]).ticket_id(&g, &m)
     );
 }
 
@@ -245,7 +249,7 @@ fn slots_of_other_kinds_do_not_parse_as_each_other() {
 
     // Even under one key, a chunk is not a recipient slot and the reverse.
     let key = [8u8; 32];
-    let chunk = pack_book(&w.party(), 3, vec![entry(1)]).unwrap().remove(0);
+    let chunk = pack_book(&w.party(), 3, &[entry(1)]).remove(0);
     let as_recipient = Recipient::open(&key, &chunk.seal(&key, [3; 24]), &check(&w, &r, None));
     assert!(matches!(
         as_recipient,
@@ -326,7 +330,7 @@ fn a_chunk_must_match_the_recipient_slot_that_points_to_it() {
         generation: 3,
         index: 1,
         count: 2,
-        entries: vec![entry(1)],
+        fragment: Zeroizing::new(vec![0x5a; 300]),
     };
     assert_eq!(
         Chunk::open(&rec, 1, &good.seal(&key, [5; 24])).unwrap(),
@@ -350,46 +354,67 @@ fn a_chunk_must_match_the_recipient_slot_that_points_to_it() {
     );
 }
 
+/// Pack `entries`, seal every chunk, check each fits one slot, and read
+/// the book back through a recipient slot that points to it.
+fn round_trip(entries: &[Entry]) -> (usize, Vec<Entry>) {
+    let w = Computer::new(0x10);
+    let chunks = pack_book(&w.party(), 7, entries);
+    let mut rec = recipient(&w, &Computer::new(0x20), 1);
+    rec.generation = 7;
+    rec.chunk_count = chunks.len() as u64;
+    let key = rec.book_key.chunk_key();
+    let sealed: Vec<Vec<u8>> = chunks.iter().map(|c| c.seal(&key, [6; 24])).collect();
+    for (i, s) in sealed.iter().enumerate() {
+        assert!(s.len() <= SLOT_VALUE_MAX, "chunk {i} is {} bytes", s.len());
+    }
+    (chunks.len(), read_book(&rec, &sealed).unwrap())
+}
+
 #[test]
 fn a_book_of_any_size_packs_into_full_slots_and_reads_back_whole() {
-    let w = Computer::new(0x10);
     for n in [0u32, 1, 16, 3_000] {
         let entries: Vec<Entry> = (0..n).map(entry).collect();
-        let chunks = pack_book(&w.party(), 7, entries.clone()).unwrap();
-        if n == 0 {
-            assert!(chunks.is_empty());
-            continue;
-        }
-        if n >= 16 {
-            assert!(chunks.len() > 1, "{n} entries in one chunk");
-        }
-        let mut rec = recipient(&w, &Computer::new(0x20), 1);
-        rec.generation = 7;
-        rec.chunk_count = chunks.len() as u64;
-        let key = rec.book_key.chunk_key();
-        let mut read = Vec::new();
-        for (i, c) in chunks.iter().enumerate() {
-            let sealed = c.seal(&key, [6; 24]);
-            assert!(
-                sealed.len() <= SLOT_VALUE_MAX,
-                "chunk {i} is {} bytes",
-                sealed.len()
-            );
-            read.extend(Chunk::open(&rec, i as u64, &sealed).unwrap().entries);
-        }
+        let (chunks, read) = round_trip(&entries);
         assert_eq!(read, entries);
+        match n {
+            0 => assert_eq!(chunks, 0),
+            1 => assert_eq!(chunks, 1),
+            _ => assert!(chunks > 1, "{n} entries in one chunk"),
+        }
     }
 }
 
 #[test]
-fn an_entry_too_large_for_one_slot_is_refused_not_split() {
-    let w = Computer::new(0x10);
+fn an_entry_larger_than_a_slot_spans_chunks() {
+    // About three slots of descriptor, alone and among small entries.
     let mut big = entry(1);
-    big.descriptor = vec![0; SLOT_VALUE_MAX];
-    assert_eq!(
-        pack_book(&w.party(), 1, vec![entry(0), big]),
-        Err(PackError::EntryTooLarge(1))
-    );
+    big.descriptor = vec![0xb1; 3 * SLOT_VALUE_MAX];
+    let (chunks, read) = round_trip(std::slice::from_ref(&big));
+    assert!(chunks >= 4, "{chunks} chunks");
+    assert_eq!(read, vec![big.clone()]);
+
+    let mixed = vec![entry(0), big, entry(2), entry(3)];
+    let (_, read) = round_trip(&mixed);
+    assert_eq!(read, mixed);
+}
+
+#[test]
+fn a_book_with_a_chunk_missing_or_out_of_order_is_refused() {
+    let w = Computer::new(0x10);
+    let entries: Vec<Entry> = (0..40).map(entry).collect();
+    let chunks = pack_book(&w.party(), 7, &entries);
+    assert!(chunks.len() >= 3);
+    let mut rec = recipient(&w, &Computer::new(0x20), 1);
+    rec.generation = 7;
+    rec.chunk_count = chunks.len() as u64;
+    let key = rec.book_key.chunk_key();
+    let mut sealed: Vec<Vec<u8>> = chunks.iter().map(|c| c.seal(&key, [6; 24])).collect();
+    // A write in progress: one chunk not there yet.
+    let last = sealed.pop().unwrap();
+    assert_eq!(read_book(&rec, &sealed), Err(SlotError::Count));
+    sealed.push(last);
+    sealed.swap(0, 1);
+    assert_eq!(read_book(&rec, &sealed), Err(SlotError::Index));
 }
 
 #[test]
