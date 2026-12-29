@@ -195,6 +195,13 @@ impl Engine {
 
     /// Ask the account Groups event stream to connect now if not connected.
     /// Returns `false` when no stream is active (not linked).
+    /// The account Groups stream's signals, for Groups slot reading.
+    pub fn groups_signals(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(u64, crate::plus::groups::StreamSignal)> {
+        self.groups.signals()
+    }
+
     pub fn groups_nudge(&self) -> bool {
         self.groups.nudge()
     }

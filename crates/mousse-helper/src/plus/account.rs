@@ -520,6 +520,9 @@ pub struct Account {
     fresh: tokio::sync::Mutex<Option<([u8; CHALLENGE_LEN], Result<FreshList, Failure>)>>,
     /// How many such fetches have finished.
     fresh_done: std::sync::atomic::AtomicU64,
+    /// Raised whenever the online list's members change or it goes, for
+    /// Groups slot reading.
+    list_changed: tokio::sync::watch::Sender<u64>,
 }
 
 /// A device list fetched from Plus and verified just now, for
@@ -648,6 +651,7 @@ impl Account {
             groups: super::groups_slots::Slots::in_dir(dir),
             fresh: tokio::sync::Mutex::new(None),
             fresh_done: std::sync::atomic::AtomicU64::new(0),
+            list_changed: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -745,7 +749,15 @@ impl Account {
         let not_after = online.list.not_after.0;
         let left = not_after.saturating_sub(engine.clock.now().0);
         let account = super::groups_slots::account_tag(&online.me.account);
-        *self.online.lock().unwrap_or_else(|e| e.into_inner()) = Some(online);
+        let digest = online.list.members_digest;
+        let old = self
+            .online
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(online);
+        if old.is_none_or(|o| o.list.members_digest != digest) {
+            self.list_changed.send_modify(|n| *n += 1);
+        }
         let mut timer = self.list_timer.lock().unwrap_or_else(|e| e.into_inner());
         if timer.as_ref().is_some_and(|(n, _)| *n == not_after) {
             return;
@@ -781,7 +793,15 @@ impl Account {
         if let Ok(mut last) = self.fresh.try_lock() {
             *last = None;
         }
-        *self.online.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if self
+            .online
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some()
+        {
+            self.list_changed.send_modify(|n| *n += 1);
+        }
         *self.chain.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some((_, t)) = self
             .list_timer
@@ -791,6 +811,11 @@ impl Account {
         {
             t.abort();
         }
+    }
+
+    /// Wakes when the online list's members change or it goes.
+    pub(crate) fn list_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.list_changed.subscribe()
     }
 
     /// The list verified online from Plus in this run, if any.

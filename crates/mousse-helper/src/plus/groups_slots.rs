@@ -1031,6 +1031,15 @@ impl Slots {
         }
     }
 
+    /// Writers that left the list: what was read of them (their pending
+    /// offers) goes from memory.
+    pub async fn drop_writers(&self, gone: &[[u8; ID_LEN]]) {
+        let mut inner = self.inner.lock().await;
+        for w in gone {
+            inner.cache.remove(w);
+        }
+    }
+
     /// After `rate_limited`: run `job` once, `after` from now. A newer
     /// retry, [`Slots::cancel_retry`] or a new link cancels one not run yet;
     /// nothing here repeats it.
