@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mousse_net_core::account::fresh::Fresh;
 use mousse_net_core::account::{
-    key_id, AccountId, AccountKind, Approval, DeviceList, KeyLink, ListMember, MemberStatement,
-    Order, SignedMember,
+    key_id, AccountId, AccountKind, Approval, DeviceList, EndpointId, KeyLink, ListMember,
+    MemberStatement, Order, SignedMember,
 };
 use mousse_net_core::cbor::{decode, encode, FieldError, Fields, Value};
 use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey};
@@ -415,8 +416,25 @@ struct State {
     /// A device list served instead of the account's own (an old one
     /// served again).
     served_list: Option<Vec<u8>>,
+    /// The proof answered to a devices request that carries a challenge.
+    fresh_proof: FreshProof,
     /// Requests to `/v1/spaces/*` that reached a route, in order.
     spaces_seen: Vec<SpacesSeen>,
+}
+
+/// The proof the stand-in answers to a fresh devices request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreshProof {
+    /// Signed by the account key, for this challenge, list and endpoint.
+    Valid,
+    /// The account key's id, but signed by another key.
+    ForeignSignature,
+    /// Signed by a key off the chain, under its own id.
+    UnpinnedKey,
+    /// Validly signed, for another challenge.
+    OtherChallenge,
+    /// Validly signed, for another endpoint.
+    OtherEndpoint,
 }
 
 /// A request to a hosted-Group route (`/v1/spaces/*`) as the stand-in saw
@@ -567,6 +585,7 @@ impl State {
             dir_put_delay_ms: 0,
             answer_delay_ms: HashMap::new(),
             served_list: None,
+            fresh_proof: FreshProof::Valid,
             spaces_seen: Vec::new(),
             profiles: HashMap::new(),
             last_avatar: None,
@@ -1138,12 +1157,32 @@ impl State {
         let mut f = Fields::decode(body)?;
         let epoch = f.optional(1);
         let sequence = f.optional(2);
-        let wait = match f.optional(3) {
+        let wait_key = f.optional(3);
+        let challenge = f.optional(4);
+        f.finish()?;
+        if let Some(challenge) = challenge {
+            // A fresh request (key 4): the challenge alone, answered at
+            // once with the list and the proof (key 2).
+            if epoch.is_some() || sequence.is_some() || wait_key.is_some() {
+                return Err(fail("invalid"));
+            }
+            let Value::Bytes(challenge) = challenge else {
+                return Err(fail("invalid"));
+            };
+            let challenge: [u8; 32] = challenge.try_into().map_err(|_| fail("invalid"))?;
+            let account = self.endpoints[&ep].account;
+            let list = match &self.served_list {
+                Some(list) => list.clone(),
+                None => self.device_list(account),
+            };
+            let proof = self.fresh_proof_for(ep, &challenge, &list);
+            return Ok(map(vec![(1, bytes(&list)), (2, bytes(&proof))]));
+        }
+        let wait = match wait_key {
             Some(Value::Uint(w)) if w <= 50 => w,
             Some(_) => return Err(fail("invalid")),
             None => 0,
         };
-        f.finish()?;
         let known = match (epoch, sequence) {
             (Some(Value::Uint(e)), Some(Value::Uint(q))) => Some((e, q)),
             (None, None) => None,
@@ -1179,6 +1218,36 @@ impl State {
             return Ok(map(vec![(1, bytes(list))]));
         }
         Ok(map(vec![(1, bytes(&self.device_list(account)))]))
+    }
+
+    /// The `mousse-plus-fresh-v1` proof for `ep`'s request with
+    /// `challenge`, answered with `list`, as [`FreshProof`] says.
+    fn fresh_proof_for(&self, ep: [u8; 16], challenge: &[u8; 32], list: &[u8]) -> Vec<u8> {
+        let key = self.account_keys.last().expect("a chain");
+        let other = SoftwareKey::generate(&mut os_rng());
+        let mut fresh = Fresh {
+            key_id: key_id(&key.public_key()),
+            challenge: *challenge,
+            list_digest: Sha256::digest(list).into(),
+            issued_at: UnixTime(now()),
+            endpoint: EndpointId(ep),
+        };
+        match self.fresh_proof {
+            FreshProof::Valid => fresh.sign(key),
+            FreshProof::ForeignSignature => fresh.sign(&other),
+            FreshProof::UnpinnedKey => {
+                fresh.key_id = key_id(&other.public_key());
+                fresh.sign(&other)
+            }
+            FreshProof::OtherChallenge => {
+                fresh.challenge[0] ^= 1;
+                fresh.sign(key)
+            }
+            FreshProof::OtherEndpoint => {
+                fresh.endpoint = EndpointId([0xee; 16]);
+                fresh.sign(key)
+            }
+        }
     }
 
     /// The member statement of a linked endpoint, if it posted one.
@@ -2545,6 +2614,11 @@ impl PlusStandIn {
     /// Serve `list` as every account's device list (`None`: their own).
     pub fn serve_account_list(&self, list: Option<Vec<u8>>) {
         self.s().served_list = list;
+    }
+
+    /// What a fresh devices request (one with a challenge) gets as proof.
+    pub fn set_fresh_proof(&self, proof: FreshProof) {
+        self.s().fresh_proof = proof;
     }
 
     pub fn set_answer_delay_ms(&self, path: &str, ms: u64) {

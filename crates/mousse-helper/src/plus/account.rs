@@ -4070,4 +4070,229 @@ mod tests {
         assert_eq!(ended["reason"], "denied");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    // ----- account.groups.list {fresh} through the Plus stand-in --------
+
+    use crate::plus::plus_standin::{FreshProof, PlusStandIn};
+
+    /// A computer linked at the stand-in with what the fresh path needs:
+    /// its account and endpoint, the account key pinned, and its member
+    /// statement posted, so the list the stand-in signs names it. Nothing
+    /// is verified online yet.
+    struct FreshSetup {
+        standin: PlusStandIn,
+        plus: Arc<Plus>,
+        engine: Arc<Engine>,
+        account: Arc<Account>,
+        endpoint: [u8; 16],
+        pin: KeyPin,
+        dir: PathBuf,
+        _events: (
+            tokio::sync::mpsc::UnboundedReceiver<Json>,
+            tokio::sync::mpsc::UnboundedReceiver<Json>,
+        ),
+    }
+
+    async fn fresh_setup(tag: &str) -> FreshSetup {
+        use mousse_net_core::grants::OwnerRef;
+        use mousse_net_core::identity::SoftwareKey;
+        use mousse_net_core::pairing::CpaceExchangeFactory;
+        use mousse_net_io::rng::os_rng;
+        use mousse_net_io::{Host, HostConfig, SystemClock};
+        let standin = PlusStandIn::start();
+        let dir = crate::plus::tests::temp_dir(tag);
+        let (plus, plus_events) = crate::plus::tests::linked(&standin, &dir).await;
+        let host_key = SoftwareKey::generate(&mut os_rng());
+        let clock = Arc::new(SystemClock::new());
+        let config = HostConfig {
+            name: "host".into(),
+            state_dir: None,
+            owner: OwnerRef::from_bytes([7; 16]),
+            limits: mousse_net_io::Limits::DEFAULT,
+            clock: clock.clone(),
+            ticket_identity: None,
+            streams: None,
+        };
+        let (host, _host_events) =
+            Host::new(Arc::new(host_key.clone()), config, CpaceExchangeFactory).unwrap();
+        let removal = crate::revoke::Removal::start(host.clone(), &dir);
+        let (engine, engine_events) = Engine::new(
+            host,
+            removal,
+            Arc::new(host_key.clone()),
+            clock,
+            dir.clone(),
+        );
+        let (account_id, endpoint) = plus.account_ids().await.unwrap();
+        let account = Account::new(
+            &dir,
+            KeyStorage::InsecureFile,
+            "test-endpoint",
+            Some(endpoint),
+        );
+        let pin = KeyPin::first_use(&plus.account_keys().await.unwrap()).unwrap();
+        let key = hex(&pin.to_cbor());
+        account
+            .update(|f| {
+                f.endpoint = Some(hex(&endpoint));
+                f.account = Some(hex(&account_id));
+                f.pin = Pin::Pinned { key };
+            })
+            .unwrap();
+        let statement = MemberStatement {
+            account: AccountId(account_id),
+            endpoint: EndpointId(endpoint),
+            plus_key: plus.key().unwrap().public_key(),
+            identity: host_key.public_key(),
+            agreement: account.agreement().unwrap().public_key(),
+            kind: AccountKind::Computer,
+            issued_at: engine.clock.now(),
+        };
+        let member = SignedMember::sign(statement, &host_key).unwrap();
+        plus.account_member(random_bytes::<16>(), member.envelope())
+            .await
+            .unwrap();
+        FreshSetup {
+            standin,
+            plus,
+            engine,
+            account,
+            endpoint,
+            pin,
+            dir,
+            _events: (plus_events, engine_events),
+        }
+    }
+
+    const CHALLENGE: [u8; CHALLENGE_LEN] = [0x42; CHALLENGE_LEN];
+
+    /// A refused fresh fetch: an error (the op answers `unavailable`, with
+    /// no list or chain), nothing of it kept, and a plain list request
+    /// after it still has no list (none was verified online).
+    async fn refused_fresh(proof: FreshProof, why: &str, tag: &str) {
+        let s = fresh_setup(tag).await;
+        s.standin.set_fresh_proof(proof);
+        let answer = s
+            .account
+            .groups_list_fresh(&s.engine, &s.plus, CHALLENGE)
+            .await;
+        let e = answer.expect_err("a refused proof is never an answer");
+        assert!(matches!(e, Failure::Bad(_)), "{e:?}");
+        assert_eq!(e.local_code(), None, "not a list state: unavailable");
+        // Refused for the proof itself: the list before it checked out.
+        assert!(e.to_string().contains(why), "{e}");
+        // The failure names no list or key chain.
+        let chain = s.plus.account_keys().await.unwrap();
+        let text = format!("{e} {e:?}");
+        for k in &chain {
+            assert!(!text.contains(&super::super::client::base64url(k)));
+        }
+        assert!(s.account.fresh.lock().unwrap().is_empty(), "nothing cached");
+        assert!(s.account.online().is_none());
+        let plain = s.account.groups_list(&s.engine, &s.plus).await.unwrap();
+        assert_eq!(plain["state"], "none", "{plain}");
+        assert!(plain.get("list").is_none() && plain.get("chain").is_none());
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn groups_fresh_a_proof_signed_by_another_key_is_refused() {
+        refused_fresh(
+            FreshProof::ForeignSignature,
+            "fresh proof signature does not verify",
+            "fresh-foreign",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn groups_fresh_a_proof_under_an_unpinned_key_is_refused() {
+        refused_fresh(
+            FreshProof::UnpinnedKey,
+            "fresh proof signed by an unpinned key",
+            "fresh-unpinned",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn groups_fresh_a_proof_for_another_challenge_is_refused() {
+        refused_fresh(
+            FreshProof::OtherChallenge,
+            "fresh proof is for another challenge",
+            "fresh-challenge",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn groups_fresh_a_proof_for_another_endpoint_is_refused() {
+        refused_fresh(
+            FreshProof::OtherEndpoint,
+            "fresh proof is for another endpoint",
+            "fresh-endpoint",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn groups_fresh_an_unlink_while_plus_answers_gives_none_for_the_old_link() {
+        let s = fresh_setup("fresh-unlink").await;
+        // The answer is held while the link changes.
+        s.standin.set_answer_delay_ms("/v1/account/devices", 500);
+        let old = s.plus.link_generation();
+        assert!(old.is_some());
+        let fetch = s.account.groups_list_fresh(&s.engine, &s.plus, CHALLENGE);
+        let unlink = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            s.plus.unlink().await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(fetch, unlink);
+        let v = answer.unwrap();
+        assert_eq!(v["state"], "none", "{v}");
+        assert_eq!(v["link"], json!(old), "the answer is the old link's");
+        assert_ne!(s.plus.link_generation(), old);
+        assert!(v.get("list").is_none() && v.get("chain").is_none());
+        assert!(s.account.fresh.lock().unwrap().is_empty(), "nothing cached");
+        assert!(s.account.online().is_none());
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn groups_fresh_a_valid_proof_answers_ok_with_it() {
+        let s = fresh_setup("fresh-valid").await;
+        let before = s.engine.clock.now().0;
+        let v = s
+            .account
+            .groups_list_fresh(&s.engine, &s.plus, CHALLENGE)
+            .await
+            .unwrap();
+        let after = s.engine.clock.now().0;
+        assert_eq!(v["state"], "ok", "{v}");
+        assert_eq!(v["fresh"], true);
+        let decode =
+            |k: &str| crate::plus::plus_standin::base64url_decode(v[k].as_str().unwrap()).unwrap();
+        let proof = decode("fresh_envelope");
+        let list = decode("list");
+        // The answer's issue time is the proof's, which checks out against
+        // the same challenge, list and endpoint.
+        let proved = verify_fresh(
+            &proof,
+            &list,
+            &CHALLENGE,
+            &s.pin,
+            EndpointId(s.endpoint),
+            UnixTime(after),
+            skew(),
+        )
+        .unwrap();
+        assert_eq!(v["issued_at"], json!(proved.0));
+        assert!((before..=after).contains(&proved.0));
+        assert!(v["list_issued_at"].is_u64());
+        assert!(v["chain"].is_array());
+        // A fresh answer is never kept as the list verified online.
+        assert!(s.account.fresh.lock().unwrap().is_empty());
+        let plain = s.account.groups_list(&s.engine, &s.plus).await.unwrap();
+        assert_eq!(plain["state"], "none", "{plain}");
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
 }
