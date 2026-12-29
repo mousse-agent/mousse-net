@@ -20,6 +20,8 @@
 //! - [`session`]: certificate-driven session lifetime and path switching.
 //! - [`pairmail`]: per-pairing directory and mailbox material from the pair
 //!   secret, sealing, and the manifest pin check.
+//! - [`groups_device`]: the identity-signed binding of a Groups device key
+//!   to a computer of the account, for one Group.
 //! - [`groups_slots`]: Groups slots, the sealed directory slots that carry
 //!   Groups offers between an account's computers.
 //! - [`removal`]: "remove on all my hosts": grant lists, signed removals
@@ -183,6 +185,7 @@ pub mod conn_id;
 pub mod control;
 pub mod cpace;
 pub mod grants;
+pub mod groups_device;
 pub mod groups_slots;
 pub mod identity;
 pub mod limits;
