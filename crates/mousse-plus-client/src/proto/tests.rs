@@ -612,3 +612,17 @@ fn debug_output_hides_tokens_and_handoff_codes() {
     assert!(!shown.contains("BCDFGHJK"), "{shown}");
     assert!(shown.contains("HandoffCode(..)"), "{shown}");
 }
+
+#[test]
+fn the_devices_request_is_unchanged_and_only_the_fresh_one_carries_a_challenge() {
+    // The bytes every devices request had before the fresh key existed.
+    assert_eq!(devices_request(None, 0), vec![0xa0]);
+    assert_eq!(
+        devices_request(Some((1, 2)), 50),
+        vec![0xa3, 0x01, 0x01, 0x02, 0x02, 0x03, 0x18, 0x32]
+    );
+    assert_eq!(devices_request(None, 7), vec![0xa1, 0x03, 0x07]);
+    let mut fresh = vec![0xa1, 0x04, 0x58, 0x20];
+    fresh.extend_from_slice(&[9; 32]);
+    assert_eq!(fresh_devices_request(&[9; 32]), fresh);
+}

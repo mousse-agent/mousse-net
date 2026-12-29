@@ -631,6 +631,20 @@ pub fn devices_request(known: Option<(u64, u64)>, wait_secs: u64) -> Vec<u8> {
     map(fields)
 }
 
+/// The devices request key that carries a Groups server's 32-byte
+/// challenge (Plus draft; the number is Plus's to fix). Sent only by
+/// [`fresh_devices_request`].
+pub const DEVICES_FRESH_KEY: u64 = 4;
+/// The devices answer key of Plus's signed proof that it answered that
+/// challenge (`mousse-plus-fresh-v1` envelope bytes; Plus draft).
+pub const DEVICES_FRESH_ANSWER_KEY: u64 = 2;
+
+/// `POST /v1/account/devices` bound to `challenge`: `{4: challenge}`, no
+/// order and no wait.
+pub fn fresh_devices_request(challenge: &[u8; 32]) -> Vec<u8> {
+    map(vec![(DEVICES_FRESH_KEY, bytes(challenge))])
+}
+
 /// `POST /v1/account/approval` (API 1.1, §16): `{1: request id, 2:
 /// approval envelope}`.
 pub fn approval_request(request_id: &[u8; 16], approval: &[u8]) -> Vec<u8> {
