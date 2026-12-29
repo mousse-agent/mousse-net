@@ -48,7 +48,7 @@ title = "Groups slots on a computer: only computers on the list verified online 
 plan = "mousse-spaces docs/groups-account-devices.md §6, Outage boundaries"
 targets = ["linux-x64", "macos-arm64", "windows-x64"]
 judge = "cargo-test"
-min_tests = 43
+min_tests = 45
 
 [[check.local]]
 target = "linux-x64"
