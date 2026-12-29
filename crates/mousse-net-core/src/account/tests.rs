@@ -917,3 +917,52 @@ fn an_approval_is_an_identity_record_of_its_own_domain() {
         Err(ApprovalError::Format(AccountError::WrongDomain))
     );
 }
+
+// --- A verifier not on the list (a standalone Groups server) ---------------
+
+#[test]
+fn a_verifier_off_the_list_checks_everything_but_its_own_membership() {
+    let key = soft(0x70);
+    let pin = pin_of(&key);
+    let (c, p) = (computer(), phone());
+    let bytes = list(&key, vec![c.listed(), p.listed()], (1, 1)).sign(&key);
+    let got = verify_list_for_account(&bytes, &pin, ACCOUNT, None, UnixTime(T + 60), SKEW).unwrap();
+    assert_eq!(got.members.len(), 2);
+    // Another account, a stale order, expiry and a foreign key still refuse.
+    assert_eq!(
+        verify_list_for_account(&bytes, &pin, OTHER_ACCOUNT, None, UnixTime(T + 60), SKEW),
+        Err(ListError::OtherAccount)
+    );
+    let newer = Last {
+        order: Order {
+            epoch: 1,
+            sequence: 2,
+        },
+        ..got.last()
+    };
+    assert_eq!(
+        verify_list_for_account(&bytes, &pin, ACCOUNT, Some(&newer), UnixTime(T + 60), SKEW),
+        Err(ListError::Stale)
+    );
+    assert_eq!(
+        verify_list_for_account(&bytes, &pin, ACCOUNT, None, UnixTime(T + DAY), SKEW),
+        Err(ListError::Expired)
+    );
+    assert_eq!(
+        verify_list_for_account(
+            &bytes,
+            &pin_of(&soft(0x71)),
+            ACCOUNT,
+            None,
+            UnixTime(T + 60),
+            SKEW
+        ),
+        Err(ListError::UnknownKey)
+    );
+    // A device on the list still requires itself (step 6) through verify_list.
+    let other = Device::new(0x30, ACCOUNT, 0x09, AccountKind::Computer);
+    assert!(matches!(
+        check(&bytes, &pin, &other.me(), None),
+        Err(ListError::NotMember(_))
+    ));
+}

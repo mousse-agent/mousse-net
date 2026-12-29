@@ -841,6 +841,33 @@ pub fn verify_list(
     now: UnixTime,
     skew_secs: u64,
 ) -> Result<VerifiedList, ListError> {
+    verify_list_inner(bytes, pin, me.account, Some(me), last, now, skew_secs)
+}
+
+/// Check a device list for `account` as a verifier that is not on it (a
+/// standalone Groups server): every step of [`verify_list`] but step 6. The
+/// caller decides which member it needs the list to name, for example with
+/// [`crate::groups_device::verify_groups_device`].
+pub fn verify_list_for_account(
+    bytes: &[u8],
+    pin: &KeyPin,
+    account: AccountId,
+    last: Option<&Last>,
+    now: UnixTime,
+    skew_secs: u64,
+) -> Result<VerifiedList, ListError> {
+    verify_list_inner(bytes, pin, account, None, last, now, skew_secs)
+}
+
+fn verify_list_inner(
+    bytes: &[u8],
+    pin: &KeyPin,
+    expected_account: AccountId,
+    me: Option<&Me>,
+    last: Option<&Last>,
+    now: UnixTime,
+    skew_secs: u64,
+) -> Result<VerifiedList, ListError> {
     // 1. Parse, domain, key, signature.
     let (record, signature) = open_envelope(bytes).map_err(ListError::Format)?;
     let mut f = open_record(&record, DEVICES_DOMAIN).map_err(ListError::Format)?;
@@ -885,7 +912,7 @@ pub fn verify_list(
     }
 
     // 3. The account.
-    if account != me.account && !cfg!(mousse_control = "account-foreign-account") {
+    if account != expected_account && !cfg!(mousse_control = "account-foreign-account") {
         return Err(ListError::OtherAccount);
     }
 
@@ -939,13 +966,15 @@ pub fn verify_list(
         members.push(ListMember { member, platform });
     }
 
-    // 6. This device, as it is.
-    let named = members.iter().any(|m| {
-        let s = m.member.statement();
-        s.endpoint == me.endpoint
-            && s.identity == me.identity
-            && s.agreement == me.agreement
-            && s.kind == me.kind
+    // 6. This device, as it is (a verifier on the list only).
+    let named = me.is_none_or(|me| {
+        members.iter().any(|m| {
+            let s = m.member.statement();
+            s.endpoint == me.endpoint
+                && s.identity == me.identity
+                && s.agreement == me.agreement
+                && s.kind == me.kind
+        })
     });
     if !named && !cfg!(mousse_control = "account-skip-self") {
         return Err(ListError::NotMember(Last {

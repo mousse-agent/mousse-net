@@ -16,7 +16,9 @@
 
 use std::fmt;
 
-use crate::account::{AccountError, AccountId, EndpointId, MemberStatement, ID_LEN};
+use crate::account::{
+    AccountError, AccountId, AccountKind, EndpointId, MemberStatement, VerifiedList, ID_LEN,
+};
 use crate::cbor::{self, Fields, Value};
 use crate::identity::{
     IdentityPublicKey, IdentityRecord, IdentitySigner, PublicKey, RawSignature, SignerError,
@@ -188,13 +190,72 @@ impl SignedGroupsDevice {
     }
 }
 
+/// Why [`verify_groups_device`] refused a binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupsDeviceError {
+    /// Malformed, or its signature does not verify.
+    Format(AccountError),
+    /// For another Group.
+    Group,
+    /// For another Groups device key.
+    DeviceKey,
+    /// The list does not name its computer (account, endpoint and identity
+    /// key), or names it as a client app.
+    NotListed,
+}
+
+impl fmt::Display for GroupsDeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GroupsDeviceError::Format(e) => write!(f, "groups device binding: {e}"),
+            GroupsDeviceError::Group => f.write_str("groups device binding is for another group"),
+            GroupsDeviceError::DeviceKey => {
+                f.write_str("groups device binding is for another device key")
+            }
+            GroupsDeviceError::NotListed => {
+                f.write_str("groups device binding names no computer on the list")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GroupsDeviceError {}
+
+/// Check a binding envelope for one Group and the Groups device key opening
+/// the session, against a list that has passed
+/// [`crate::account::verify_list_for_account`]: the identity signature,
+/// the Group, the device key, and that the list names its computer as a
+/// computer (kind 1).
+pub fn verify_groups_device(
+    binding: &[u8],
+    list: &VerifiedList,
+    group: &[u8; GROUP_ID_LEN],
+    device_key: &PublicKey,
+) -> Result<GroupsDevice, GroupsDeviceError> {
+    let signed = SignedGroupsDevice::decode(binding).map_err(GroupsDeviceError::Format)?;
+    let b = signed.binding;
+    if &b.group != group {
+        return Err(GroupsDeviceError::Group);
+    }
+    if &b.device_key != device_key {
+        return Err(GroupsDeviceError::DeviceKey);
+    }
+    let listed = list.members.iter().any(|m| {
+        let s = m.member.statement();
+        b.is_member(s) && s.kind == AccountKind::Computer
+    });
+    if !listed {
+        return Err(GroupsDeviceError::NotListed);
+    }
+    Ok(b)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
     use super::*;
-    use crate::account::AccountKind;
     use crate::identity::SoftwareKey;
     use crate::time::UnixTime;
 
@@ -297,5 +358,66 @@ mod tests {
         member.identity = b.identity;
         member.account = AccountId([0xa2; ID_LEN]);
         assert!(!b.is_member(&member));
+    }
+
+    #[test]
+    fn verify_groups_device_needs_the_group_key_and_a_listed_computer() {
+        use crate::account::{ListMember, Order, SignedMember, VerifiedList};
+        let id = soft(0x10);
+        let b = binding(&id);
+        let statement = |kind| MemberStatement {
+            account: b.account,
+            endpoint: b.endpoint,
+            plus_key: soft(0x12).public_key(),
+            identity: b.identity,
+            agreement: soft(0x13).public_key(),
+            kind,
+            issued_at: UnixTime(1_790_000_000),
+        };
+        let list_of = |kind| VerifiedList {
+            order: Order {
+                epoch: 1,
+                sequence: 1,
+            },
+            issued_at: UnixTime(1_790_000_000),
+            not_after: UnixTime(1_790_086_400),
+            list_not_after: UnixTime(1_790_086_400),
+            members: vec![ListMember {
+                member: SignedMember::sign(statement(kind), &id).unwrap(),
+                platform: "Windows x64".into(),
+            }],
+            members_digest: [0; 32],
+        };
+        let listed = list_of(AccountKind::Computer);
+        let env = SignedGroupsDevice::sign(b.clone(), &id).unwrap();
+        let key = b.device_key;
+        assert_eq!(
+            verify_groups_device(env.envelope(), &listed, &b.group, &key),
+            Ok(b.clone())
+        );
+        assert_eq!(
+            verify_groups_device(env.envelope(), &listed, &[0x48; GROUP_ID_LEN], &key),
+            Err(GroupsDeviceError::Group)
+        );
+        assert_eq!(
+            verify_groups_device(env.envelope(), &listed, &b.group, &soft(0x31).public_key()),
+            Err(GroupsDeviceError::DeviceKey)
+        );
+        // Listed only as a client app, or not listed: refused.
+        assert_eq!(
+            verify_groups_device(
+                env.envelope(),
+                &list_of(AccountKind::ClientApp),
+                &b.group,
+                &key
+            ),
+            Err(GroupsDeviceError::NotListed)
+        );
+        let mut empty = listed.clone();
+        empty.members.clear();
+        assert_eq!(
+            verify_groups_device(env.envelope(), &empty, &b.group, &key),
+            Err(GroupsDeviceError::NotListed)
+        );
     }
 }
