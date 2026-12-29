@@ -213,7 +213,9 @@ these domains: `mousse-session-v1`, the session record (5.1),
 `mousse-account-member-v1`, a member statement for a Mousse Plus account
 (`docs/account-trust-design.md` §4.1), and `mousse-account-approval-v1`, a
 computer's approval of an account client app for the account's other
-computers (`docs/account-trust-design.md` §16). A new signed record
+computers (`docs/account-trust-design.md` §16), and
+`mousse-account-groups-device-v1`, a computer's binding of its Groups device
+key in one Group (mousse-spaces `docs/groups-account-devices.md` §4, F3). A new signed record
 needs a new domain string that no other record uses; the identity key MUST
 never sign raw bytes, a hash supplied from outside, or a record without its
 domain at key 1. This keeps any two signed things from ever being confused,
