@@ -48,7 +48,8 @@
 //! - `groups.slots.read {writers?: [endpoint]}` → `{writers: [{endpoint,
 //!   identity, state: "ok" | "incomplete" | "none", sequence, generation,
 //!   entries: [{group, member, descriptor, tag_key, ticket: {id,
-//!   secret}}]}], account, link}`. Errors as for publish; an expired list
+//!   secret}}]}], unsaved, account, link}`; `unsaved` is true when the
+//!   highest sequence read could not be saved (the answer still counts). Errors as for publish; an expired list
 //!   reads and deletes nothing.
 
 use std::future::Future;
@@ -463,8 +464,9 @@ async fn read(
         still: &still,
     };
     match account.groups.read(&run, only.as_deref()).await {
-        Ok(writers) => json!({
-            "writers": writers.iter().map(|w| json!({
+        Ok(pass) => json!({
+            "unsaved": pass.save_failed,
+            "writers": pass.writers.iter().map(|w| json!({
                 "endpoint": hex(&w.writer.endpoint.0),
                 "identity": hex(w.writer.identity.as_bytes()),
                 "state": w.state.word(),
@@ -504,6 +506,46 @@ fn listed(
         .unwrap_or_default()
 }
 
+/// The list or the blocks here changed: the helper rotates its own book
+/// when a reader left or is blocked, with no publish from the desktop, and
+/// raises `account.groups.list {state: "changed", account, link}` when the
+/// list changed or a rotation ran, so the desktop checks again.
+async fn rotate_now(shared: &Shared, account: &Account, plus: &Plus, list_changed: bool) {
+    let Ok(u) = under(shared, account, plus) else {
+        return;
+    };
+    let still = || plus.link_generation() == u.gen && plus.endpoint_id() == Some(u.link);
+    let dir = PlusDir {
+        plus,
+        link: u.link,
+        still: &still,
+    };
+    let run = Run {
+        dir: &dir,
+        view: &u.view,
+        agreement: &u.agreement,
+        link: u.link,
+        key: &u.key,
+        still: &still,
+    };
+    let rotated = match account.groups.rotate(&run).await {
+        Ok(rotated) => rotated,
+        Err(e) => {
+            // Tried again on the next list change, block or publish.
+            crate::applog::line(format!("groups slots: rotation not written: {}", e.word()));
+            false
+        }
+    };
+    if (list_changed || rotated) && still() {
+        shared.event(json!({
+            "ev": "account.groups.list",
+            "state": "changed",
+            "account": u.tag,
+            "link": u.gen,
+        }));
+    }
+}
+
 /// Read Groups slots when Plus's account event stream says a writer's
 /// changed, on connects and on list changes ([`crate::plus::groups_dir`]),
 /// for the helper's life. No timer repeats anything: one settle sleep per
@@ -522,6 +564,7 @@ pub async fn watch_dir(shared: Arc<Shared>) {
     };
     let mut signals = shared.engine.groups_signals();
     let mut lists = account.list_changes();
+    let mut grants = shared.engine.host.grants_changed();
     let mut watch = DirWatch::new();
     let mut gen = plus.link_generation();
     let mut settle: Option<Sleep> = None;
@@ -579,6 +622,18 @@ pub async fn watch_dir(shared: Arc<Shared>) {
                 if gen != plus.link_generation() {
                     (watch, gen, settle, retry) = (DirWatch::new(), plus.link_generation(), None, None);
                 }
+                rotate_now(&shared, &account, &plus, true).await;
+                let (reads, gone) = watch.list_changed(&listed(&shared, &account, &plus));
+                account.groups.drop_writers(&gone).await;
+                reads
+            }
+            changed = grants.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                // A computer blocked or unblocked here: written to and read
+                // only while it is not.
+                rotate_now(&shared, &account, &plus, false).await;
                 let (reads, gone) = watch.list_changed(&listed(&shared, &account, &plus));
                 account.groups.drop_writers(&gone).await;
                 reads
@@ -622,8 +677,8 @@ pub async fn watch_dir(shared: Arc<Shared>) {
             continue;
         }
         match answer {
-            Ok(results) => {
-                for r in results {
+            Ok(pass) => {
+                for r in pass.writers {
                     let ok = r.state != crate::plus::groups_slots::ReadState::Incomplete;
                     let w = r.writer.endpoint.0;
                     watch.done(w, ok);

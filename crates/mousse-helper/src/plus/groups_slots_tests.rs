@@ -272,6 +272,30 @@ impl Side {
         )
         .await
         .unwrap()
+        .writers
+    }
+
+    /// [`Side::read`] with `c`'s view of `list`, blocking `blocked`.
+    async fn read_of(
+        &mut self,
+        w: &World,
+        c: &Computer,
+        list: &[MemberStatement],
+    ) -> Vec<WriterRead> {
+        let mut save = |_: &State| Ok(());
+        let view = View::new(ACCOUNT, list, c.endpoint(), &|_| false, (NOT_AFTER, NOW)).unwrap();
+        read(
+            &w.dir(c),
+            &view,
+            &c.agreement,
+            &mut self.state,
+            &mut self.cache,
+            &mut save,
+            None,
+        )
+        .await
+        .unwrap()
+        .writers
     }
 }
 
@@ -380,7 +404,8 @@ async fn groups_slots_issued_raises_only_that_readers_sequence() {
     let reads = b.read(&w, &w.b).await;
     let got = from(&reads, &w.a);
     assert_eq!(got.state, ReadState::Ok);
-    assert_eq!(got.sequence, Some(seq + 1));
+    // The writer's sequence counter is shared by all its readers: it rose.
+    assert!(got.sequence.unwrap() > seq);
     assert_eq!(got.generation, Some(first.generation));
 }
 
@@ -825,8 +850,17 @@ async fn groups_slots_secrets_never_reach_errors_logs_or_debug() {
     secrets.extend(a.state.readers.iter().map(|r| r.seed.as_bytes().to_vec()));
     secrets.extend(entries(5).iter().map(|e| e.tag_key.to_vec()));
 
+    // A successful read, with its entries, formatted whole.
+    let mut ok_reader = Side::default();
+    let ok_reads = ok_reader.read(&w, &w.b).await;
+    assert_eq!(from(&ok_reads, &w.a).entries.len(), 5);
     // Errors of every kind, and the log lines they and refusals leave.
-    let mut texts = vec![format!("{p:?}"), format!("{:?}", a.state)];
+    let mut texts = vec![
+        format!("{p:?}"),
+        format!("{:?}", a.state),
+        format!("{ok_reads:?}"),
+        format!("{:?}", ok_reader.state),
+    ];
     w.shelf.lock().unwrap().quota = Some(0);
     let e = a
         .publish(&w, &w.a, &view, entries(6), &[])
@@ -909,6 +943,7 @@ async fn groups_slots_publish_and_read_over_the_plus_stand_in() {
         )
         .await
         .unwrap()
+        .writers
     };
     let reads = read_b().await;
     assert_eq!(from(&reads, &w.a).state, ReadState::Ok);
@@ -926,4 +961,281 @@ async fn groups_slots_publish_and_read_over_the_plus_stand_in() {
     assert_eq!(from(&reads, &w.a).state, ReadState::Ok);
     assert_eq!(from(&reads, &w.a).entries.len(), 3, "the old book is whole");
     let _ = std::fs::remove_dir_all(folder);
+}
+
+/// `c`'s view of the whole list with `blocked` blocked here.
+fn view_blocking(w: &World, c: &Computer, blocked: &[&Computer]) -> View {
+    let ids: Vec<_> = blocked.iter().map(|b| b.statement.identity).collect();
+    View::new(
+        ACCOUNT,
+        &w.list(),
+        c.endpoint(),
+        &|id| ids.contains(id),
+        (NOT_AFTER, NOW),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn groups_slots_a_reader_blocked_then_unblocked_reads_the_new_seed_and_offers() {
+    let w = World::new();
+    let mut a = Side::default();
+    let first = a
+        .publish(&w, &w.a, &w.view(&w.a), entries(3), &[])
+        .await
+        .unwrap();
+    let mut b = Side::default();
+    let before = b.read_of(&w, &w.b, &w.list()).await;
+    assert_eq!(read_tickets(from(&before, &w.a)), tickets_for(&first, &w.b));
+
+    // A blocks B: a new book, and B's slot cleared but kept.
+    let blocked = a
+        .publish(&w, &w.a, &view_blocking(&w, &w.a, &[&w.b]), entries(3), &[])
+        .await
+        .unwrap();
+    assert!(blocked
+        .readers
+        .iter()
+        .all(|(r, _)| r.endpoint != w.b.endpoint()));
+    assert!(
+        w.sealed(&w.recipient(&w.a, &w.b)).is_some(),
+        "kept, not deleted"
+    );
+    let cleared = b.read_of(&w, &w.b, &w.list()).await;
+    assert_eq!(from(&cleared, &w.a).state, ReadState::Ok);
+    assert!(
+        from(&cleared, &w.a).entries.is_empty(),
+        "no offers while blocked"
+    );
+
+    // Unblocked: B reads A's offers again, under a new seed, never refused
+    // as older than what it saw.
+    let again = a
+        .publish(&w, &w.a, &w.view(&w.a), entries(3), &[])
+        .await
+        .unwrap();
+    let after = b.read_of(&w, &w.b, &w.list()).await;
+    let got = from(&after, &w.a);
+    assert_eq!(got.state, ReadState::Ok);
+    assert_eq!(got.entries.len(), 3);
+    assert_eq!(read_tickets(got), tickets_for(&again, &w.b));
+    assert_ne!(
+        tickets_for(&again, &w.b),
+        tickets_for(&first, &w.b),
+        "a new seed"
+    );
+}
+
+#[tokio::test]
+async fn groups_slots_a_writer_that_lost_its_state_writes_above_every_old_sequence() {
+    let w = World::new();
+    let dir = temp_dir("lost");
+    let still = || true;
+    let view = w.view(&w.a);
+    let mem = w.dir(&w.a);
+    let run = Run {
+        dir: &mem,
+        view: &view,
+        agreement: &w.a.agreement,
+        link: [1; ID_LEN],
+        key: &[7; 32],
+        still: &still,
+    };
+    Slots::in_dir(&dir)
+        .publish(&run, entries(2), &[])
+        .await
+        .unwrap();
+    let mut b = Side::default();
+    let seen = from(&b.read(&w, &w.b).await, &w.a).sequence.unwrap();
+    // The state file is lost: the next state starts at the wall clock.
+    std::fs::remove_file(dir.join(FILE)).unwrap();
+    assert!(State::fresh().next_sequence > seen);
+    Slots::in_dir(&dir)
+        .publish(&run, entries(5), &[])
+        .await
+        .unwrap();
+    let reads = b.read(&w, &w.b).await;
+    let got = from(&reads, &w.a);
+    assert_eq!(got.state, ReadState::Ok, "not refused as older");
+    assert_eq!(got.entries.len(), 5);
+    assert!(got.sequence.unwrap() > seen);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn groups_slots_the_helper_rotates_on_its_own_when_a_reader_leaves_or_is_blocked() {
+    let w = World::new();
+    let mut a = Side::default();
+    a.publish(&w, &w.a, &w.view(&w.a), entries(30), &[])
+        .await
+        .unwrap();
+    let old = a.state.current.clone().unwrap();
+    let mut save = |_: &State| Ok(());
+    // Nothing changed: nothing written.
+    let at = w.requests();
+    assert!(!rotate(
+        &w.dir(&w.a),
+        &w.view(&w.a),
+        &w.a.agreement,
+        &mut a.state,
+        &mut save
+    )
+    .await
+    .unwrap());
+    assert_eq!(w.requests(), at);
+
+    // C leaves the list: a new generation under a new key, C's slot gone.
+    let list: Vec<MemberStatement> = w
+        .list()
+        .into_iter()
+        .filter(|m| m.endpoint != w.c.endpoint())
+        .collect();
+    let view = w.view_of(&w.a, &list);
+    assert!(
+        rotate(&w.dir(&w.a), &view, &w.a.agreement, &mut a.state, &mut save)
+            .await
+            .unwrap()
+    );
+    let new = a.state.current.clone().unwrap();
+    assert_eq!(new.generation, old.generation + 1);
+    assert!(w.sealed(&w.recipient(&w.a, &w.c)).is_none());
+    // The old book key opens none of the new chunks.
+    let chunk = w.sealed(&new.key.chunk_id(new.generation, 0)).unwrap();
+    assert!(pairmail::open(&old.key.chunk_key(), &chunk).is_err());
+    assert!(pairmail::open(&new.key.chunk_key(), &chunk).is_ok());
+    // B still reads the whole book.
+    let mut b = Side::default();
+    let reads = b.read_of(&w, &w.b, &list).await;
+    assert_eq!(from(&reads, &w.a).entries.len(), 30);
+
+    // B blocked here: rotated again, B's slot cleared.
+    let b_id = w.b.statement.identity;
+    let view = View::new(
+        ACCOUNT,
+        &list,
+        w.a.endpoint(),
+        &|id| *id == b_id,
+        (NOT_AFTER, NOW),
+    )
+    .unwrap();
+    assert!(
+        rotate(&w.dir(&w.a), &view, &w.a.agreement, &mut a.state, &mut save)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        a.state.current.as_ref().unwrap().generation,
+        new.generation + 1
+    );
+    let reads = b.read_of(&w, &w.b, &list).await;
+    assert!(from(&reads, &w.a).entries.is_empty());
+    // Once cleared, nothing more to do.
+    assert!(
+        !rotate(&w.dir(&w.a), &view, &w.a.agreement, &mut a.state, &mut save)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn groups_slots_forget_during_an_op_discards_its_result_and_saves_nothing() {
+    let w = World::new();
+    let dir = temp_dir("forget");
+    let slots = Slots::in_dir(&dir);
+    let still = || true;
+    let view = w.view(&w.a);
+    let mem = Forgetting {
+        inner: w.dir(&w.a),
+        slots: &slots,
+        writes: AtomicUsize::new(0),
+    };
+    let run = Run {
+        dir: &mem,
+        view: &view,
+        agreement: &w.a.agreement,
+        link: [1; ID_LEN],
+        key: &[7; 32],
+        still: &still,
+    };
+    let e = slots.publish(&run, entries(3), &[]).await.unwrap_err();
+    assert_eq!(e, GroupsError::Moved, "the op's result is discarded");
+    assert!(!dir.join(FILE).exists(), "nothing saved after the forget");
+    // The next op starts from nothing (a new seed for B).
+    let plain = w.dir(&w.a);
+    let run = Run {
+        dir: &plain,
+        view: &view,
+        agreement: &w.a.agreement,
+        link: [1; ID_LEN],
+        key: &[7; 32],
+        still: &still,
+    };
+    let p = slots.publish(&run, entries(3), &[]).await.unwrap();
+    assert_eq!(p.readers.len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A directory that forgets the slots' state at its second write, as a new
+/// link would while the op is in flight.
+struct Forgetting<'a> {
+    inner: MemDir,
+    slots: &'a Slots,
+    writes: AtomicUsize,
+}
+
+impl Dir for Forgetting<'_> {
+    async fn get(&self, slot: &[u8; 32]) -> Result<Option<Vec<u8>>, GroupsError> {
+        self.inner.get(slot).await
+    }
+    async fn put(&self, slot: &[u8; 32], v: u64, s: &[u8]) -> Result<Put, GroupsError> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.slots.forget();
+        }
+        self.inner.put(slot, v, s).await
+    }
+    async fn version(&self, slot: &[u8; 32]) -> Result<u64, GroupsError> {
+        self.inner.version(slot).await
+    }
+    async fn delete(&self, slot: &[u8; 32]) -> Result<(), GroupsError> {
+        self.inner.delete(slot).await
+    }
+}
+
+#[tokio::test]
+async fn groups_slots_a_failed_save_keeps_what_was_read() {
+    let w = World::new();
+    let mut a = Side::default();
+    a.publish(&w, &w.a, &w.view(&w.a), entries(4), &[])
+        .await
+        .unwrap();
+    let (mut state, mut cache) = (State::default(), BTreeMap::new());
+    let mut save = |_: &State| Err(GroupsError::Store);
+    let pass = read(
+        &w.dir(&w.b),
+        &w.view(&w.b),
+        &w.b.agreement,
+        &mut state,
+        &mut cache,
+        &mut save,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(pass.save_failed);
+    assert_eq!(from(&pass.writers, &w.a).entries.len(), 4);
+    // A link that moved still drops the pass.
+    let mut moved = |_: &State| Err(GroupsError::Moved);
+    let (mut state, mut cache) = (State::default(), BTreeMap::new());
+    let e = read(
+        &w.dir(&w.b),
+        &w.view(&w.b),
+        &w.b.agreement,
+        &mut state,
+        &mut cache,
+        &mut moved,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e, GroupsError::Moved);
 }

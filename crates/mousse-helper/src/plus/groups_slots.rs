@@ -55,7 +55,7 @@ use zeroize::Zeroizing;
 /// The sealed state file, in the endpoint's folder.
 pub const FILE: &str = "groups-slots.bin";
 /// The state file's format.
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 
 /// Why a Groups slot op failed. No variant carries a secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,6 +231,9 @@ pub struct View {
     pub me: MemberStatement,
     /// The other kind-1 computers on the list that are not blocked here.
     pub computers: Vec<MemberStatement>,
+    /// The other kind-1 computers on the list that are blocked here: their
+    /// recipient slots are cleared, never written with offers.
+    pub blocked: Vec<MemberStatement>,
 }
 
 /// Why there is no view to write to or read from.
@@ -261,17 +264,19 @@ impl View {
             .find(|m| m.endpoint == me)
             .ok_or(NoView::NotListed)?
             .clone();
-        let computers = members
+        let (computers, blocked) = members
             .iter()
             .filter(|m| m.account == account && m.kind == AccountKind::Computer)
             .filter(|m| m.endpoint != own.endpoint && m.identity != own.identity)
-            .filter(|m| cfg!(mousse_control = "groups-slots-ineligible") || !blocked(&m.identity))
             .cloned()
-            .collect();
+            .partition(|m| {
+                cfg!(mousse_control = "groups-slots-ineligible") || !blocked(&m.identity)
+            });
         Ok(Self {
             account,
             me: own,
             computers,
+            blocked,
         })
     }
 
@@ -316,6 +321,16 @@ struct Reader {
     generation: u64,
 }
 
+/// A reader blocked here: its recipient slot is kept (Plus never serves a
+/// deleted slot id again, so deleting it would shut it out for good once
+/// unblocked) but holds an empty book under a key and seed it never had.
+#[derive(Clone)]
+struct Parked {
+    reader: Reader,
+    /// The empty record is written.
+    cleared: bool,
+}
+
 /// What is kept at rest for one Plus link.
 #[derive(Clone, Default)]
 pub struct State {
@@ -331,6 +346,31 @@ pub struct State {
     stale: Vec<[u8; 32]>,
     /// The highest sequence fully read per writer endpoint.
     seen: BTreeMap<[u8; ID_LEN], u64>,
+    /// Readers blocked here.
+    parked: Vec<Parked>,
+    /// The next recipient slot sequence, for every reader of this writer:
+    /// it only rises, across readers that leave and come back, so a reader
+    /// that keeps the highest sequence it saw never refuses a new slot.
+    next_sequence: u64,
+    /// The entries last published (sorted), so the helper can rotate the
+    /// book itself when a reader leaves or is blocked.
+    entries: Vec<Entry>,
+}
+
+impl State {
+    /// The state of a writer with nothing saved (first use, or its file
+    /// lost): sequences start at the wall clock in milliseconds, above any
+    /// it could have used before (one per write, each at least a
+    /// millisecond apart from its creation is far more than it writes).
+    pub fn fresh() -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        Self {
+            next_sequence: now,
+            ..Self::default()
+        }
+    }
 }
 
 impl fmt::Debug for State {
@@ -406,6 +446,14 @@ pub struct WriterRead {
     pub entries: Vec<(Entry, Ticket)>,
 }
 
+/// One read pass: what was read, and whether saving the highest sequence
+/// read failed (the results stand; the next pass saves it).
+#[derive(Debug)]
+pub struct ReadPass {
+    pub writers: Vec<WriterRead>,
+    pub save_failed: bool,
+}
+
 /// A writer's book as last read whole, in memory only.
 #[derive(Clone)]
 pub struct Cached {
@@ -465,6 +513,7 @@ pub(crate) async fn publish<D: Dir>(
     if changed || removed {
         write_generation(dir, view, state, save, &entries, digest, &wanted).await?;
     }
+    state.entries = entries.clone();
     let current = state.current.clone().ok_or(GroupsError::Unavailable)?;
     for m in &view.computers {
         let pair = pair_secret(agreement, &view.me, m).map_err(|_| GroupsError::Unavailable)?;
@@ -474,8 +523,45 @@ pub(crate) async fn publish<D: Dir>(
             continue;
         }
         let mut r = r.clone();
-        write_recipient(dir, view, &pair, &mut r, &current).await?;
+        write_recipient(dir, view, &pair, &mut r, &current, &mut state.next_sequence).await?;
         state.readers[at] = r;
+        save(state)?;
+    }
+    // Readers blocked here: their slots cleared (once); readers that left
+    // the list altogether: their slots deleted.
+    let blocked: Vec<Party> = view.blocked.iter().map(party).collect();
+    let (stay, left): (Vec<Parked>, Vec<Parked>) = std::mem::take(&mut state.parked)
+        .into_iter()
+        .partition(|p| blocked.contains(&p.reader.party));
+    state.parked = stay;
+    if !left.is_empty() {
+        state.stale.extend(left.iter().map(|p| p.reader.slot));
+        save(state)?;
+    }
+    for at in 0..state.parked.len() {
+        if state.parked[at].cleared {
+            continue;
+        }
+        let party = state.parked[at].reader.party;
+        let m = view
+            .blocked
+            .iter()
+            .find(|m| self::party(m) == party)
+            .ok_or(GroupsError::Unavailable)?;
+        let pair = pair_secret(agreement, &view.me, m).map_err(|_| GroupsError::Unavailable)?;
+        let mut r = state.parked[at].reader.clone();
+        r.seed = TicketSeed::generate(&mut os_rng());
+        let empty = Gen {
+            generation: 0,
+            key: BookKey::generate(&mut os_rng()),
+            count: 0,
+            digest: [0; 32],
+        };
+        write_recipient(dir, view, &pair, &mut r, &empty, &mut state.next_sequence).await?;
+        state.parked[at] = Parked {
+            reader: r,
+            cleared: true,
+        };
         save(state)?;
     }
     // Generations no recipient slot points to any more: their chunks go.
@@ -508,6 +594,34 @@ pub(crate) async fn publish<D: Dir>(
     })
 }
 
+/// The online-verified list or the blocks here changed: when a reader left
+/// or is blocked, rotate the book from the entries last published, with
+/// publish's order and error rules. `Ok(false)`: nothing to do.
+pub(crate) async fn rotate<D: Dir>(
+    dir: &D,
+    view: &View,
+    agreement: &AgreementKey,
+    state: &mut State,
+    save: Save<'_>,
+) -> Result<bool, GroupsError> {
+    if state.current.is_none() {
+        return Ok(false);
+    }
+    let wanted: Vec<Party> = view.computers.iter().map(party).collect();
+    let blocked: Vec<Party> = view.blocked.iter().map(party).collect();
+    let reader_left = state.readers.iter().any(|r| !wanted.contains(&r.party));
+    let parked_changed = state
+        .parked
+        .iter()
+        .any(|p| !p.cleared || !blocked.contains(&p.reader.party));
+    if !reader_left && !parked_changed {
+        return Ok(false);
+    }
+    let entries = state.entries.clone();
+    publish(dir, view, agreement, state, save, entries, &[]).await?;
+    Ok(true)
+}
+
 /// The index of `party`'s reader record, made (with a fresh seed) if new.
 fn reader_index(state: &mut State, party: Party, pair: &PairSecret) -> usize {
     let slot = recipient_slot_id(pair);
@@ -520,6 +634,15 @@ fn reader_index(state: &mut State, party: Party, pair: &PairSecret) -> usize {
             state.readers[at].generation = 0;
         }
         return at;
+    }
+    if let Some(at) = state.parked.iter().position(|p| p.reader.party == party) {
+        // Unblocked: its slot is written again (same slot, next version),
+        // with a seed of its own it never had while blocked.
+        let mut r = state.parked.remove(at).reader;
+        r.seed = TicketSeed::generate(&mut os_rng());
+        r.generation = 0;
+        state.readers.push(r);
+        return state.readers.len() - 1;
     }
     state.readers.push(Reader {
         party,
@@ -584,7 +707,18 @@ async fn write_generation<D: Dir>(
         .into_iter()
         .partition(|r| wanted.contains(&r.party));
     state.readers = keep;
-    state.stale.extend(gone.iter().map(|r| r.slot));
+    let blocked: Vec<Party> = view.blocked.iter().map(party).collect();
+    for r in gone {
+        if blocked.contains(&r.party) {
+            // Cleared in the recipient phase, never deleted.
+            state.parked.push(Parked {
+                reader: r,
+                cleared: false,
+            });
+        } else {
+            state.stale.push(r.slot);
+        }
+    }
     save(state)
 }
 
@@ -597,9 +731,10 @@ async fn write_recipient<D: Dir>(
     pair: &PairSecret,
     reader: &mut Reader,
     gen: &Gen,
+    next_sequence: &mut u64,
 ) -> Result<(), GroupsError> {
     let key = recipient_slot_key(pair);
-    let mut sequence = reader.sequence + 1;
+    let mut sequence = (reader.sequence + 1).max(*next_sequence);
     let mut version = reader.version + 1;
     let seal = |sequence: u64| {
         Recipient {
@@ -634,6 +769,7 @@ async fn write_recipient<D: Dir>(
     reader.sequence = sequence;
     reader.version = version;
     reader.generation = gen.generation;
+    *next_sequence = sequence + 1;
     Ok(())
 }
 
@@ -664,8 +800,9 @@ pub(crate) async fn read<D: Dir>(
     cache: &mut BTreeMap<[u8; ID_LEN], Cached>,
     save: Save<'_>,
     only: Option<&[EndpointId]>,
-) -> Result<Vec<WriterRead>, GroupsError> {
+) -> Result<ReadPass, GroupsError> {
     let mut out = Vec::new();
+    let mut save_failed = false;
     for w in &view.computers {
         if only.is_some_and(|o| !o.contains(&w.endpoint)) {
             continue;
@@ -760,7 +897,12 @@ pub(crate) async fn read<D: Dir>(
             entries,
         };
         state.seen.insert(w.endpoint.0, rec.sequence);
-        save(state)?;
+        match save(state) {
+            Ok(()) => {}
+            Err(GroupsError::Moved) => return Err(GroupsError::Moved),
+            // What was read stays an answer; the mark is saved next time.
+            Err(_) => save_failed = true,
+        }
         out.push(WriterRead {
             writer,
             state: ReadState::Ok,
@@ -770,7 +912,10 @@ pub(crate) async fn read<D: Dir>(
         });
         cache.insert(w.endpoint.0, c);
     }
-    Ok(out)
+    Ok(ReadPass {
+        writers: out,
+        save_failed,
+    })
 }
 
 fn entries_of(c: &Cached) -> Vec<(Entry, Ticket)> {
@@ -804,22 +949,7 @@ fn state_value(s: &State) -> Value {
         (5, opt(&s.pending)),
         (
             6,
-            Value::Array(
-                s.readers
-                    .iter()
-                    .map(|r| {
-                        Value::Map(vec![
-                            (1, Value::Bytes(r.party.endpoint.0.to_vec())),
-                            (2, Value::Bytes(r.party.identity.as_bytes().to_vec())),
-                            (3, Value::Bytes(r.slot.to_vec())),
-                            (4, Value::Bytes(r.seed.as_bytes().to_vec())),
-                            (5, Value::Uint(r.sequence)),
-                            (6, Value::Uint(r.version)),
-                            (7, Value::Uint(r.generation)),
-                        ])
-                    })
-                    .collect(),
-            ),
+            Value::Array(s.readers.iter().map(reader_value).collect()),
         ),
         (
             7,
@@ -834,7 +964,62 @@ fn state_value(s: &State) -> Value {
                     .collect(),
             ),
         ),
+        (
+            9,
+            Value::Array(
+                s.parked
+                    .iter()
+                    .map(|p| {
+                        Value::Array(vec![reader_value(&p.reader), Value::Uint(p.cleared.into())])
+                    })
+                    .collect(),
+            ),
+        ),
+        (10, Value::Uint(s.next_sequence)),
+        (
+            11,
+            Value::Array(
+                s.entries
+                    .iter()
+                    .map(|e| {
+                        Value::Array(vec![
+                            Value::Bytes(e.group.to_vec()),
+                            Value::Bytes(e.member.to_vec()),
+                            Value::Bytes(e.descriptor.clone()),
+                            Value::Bytes(e.tag_key.to_vec()),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
     ])
+}
+
+fn reader_value(r: &Reader) -> Value {
+    Value::Map(vec![
+        (1, Value::Bytes(r.party.endpoint.0.to_vec())),
+        (2, Value::Bytes(r.party.identity.as_bytes().to_vec())),
+        (3, Value::Bytes(r.slot.to_vec())),
+        (4, Value::Bytes(r.seed.as_bytes().to_vec())),
+        (5, Value::Uint(r.sequence)),
+        (6, Value::Uint(r.version)),
+        (7, Value::Uint(r.generation)),
+    ])
+}
+
+fn reader_of(r: &Value) -> Option<Reader> {
+    let identity = IdentityPublicKey::from_sec1(&fixed::<65>(field(r, 2))?).ok()?;
+    Some(Reader {
+        party: Party {
+            endpoint: EndpointId(fixed(field(r, 1))?),
+            identity,
+        },
+        slot: fixed(field(r, 3))?,
+        seed: TicketSeed::from_bytes(fixed(field(r, 4))?),
+        sequence: uint(field(r, 5))?,
+        version: uint(field(r, 6))?,
+        generation: uint(field(r, 7))?,
+    })
 }
 
 fn field(v: &Value, key: u64) -> Option<&Value> {
@@ -887,19 +1072,34 @@ fn state_of(v: &Value) -> Option<State> {
     };
     let readers = array(field(v, 6))?
         .iter()
-        .map(|r| {
-            let identity = IdentityPublicKey::from_sec1(&fixed::<65>(field(r, 2))?).ok()?;
-            Some(Reader {
-                party: Party {
-                    endpoint: EndpointId(fixed(field(r, 1))?),
-                    identity,
+        .map(reader_of)
+        .collect::<Option<Vec<_>>>()?;
+    let parked = array(field(v, 9))?
+        .iter()
+        .map(|p| match p {
+            Value::Array(p) if p.len() == 2 => Some(Parked {
+                reader: reader_of(&p[0])?,
+                cleared: uint(p.get(1))? == 1,
+            }),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let entries = array(field(v, 11))?
+        .iter()
+        .map(|e| match e {
+            Value::Array(e) if e.len() == 4 => Some(Entry {
+                group: fixed(e.first())?,
+                member: fixed(e.get(1))?,
+                descriptor: match e.get(2)? {
+                    Value::Bytes(b) => b.clone(),
+                    _ => return None,
                 },
-                slot: fixed(field(r, 3))?,
-                seed: TicketSeed::from_bytes(fixed(field(r, 4))?),
-                sequence: uint(field(r, 5))?,
-                version: uint(field(r, 6))?,
-                generation: uint(field(r, 7))?,
-            })
+                tag_key: match e.get(3)? {
+                    Value::Bytes(b) => Zeroizing::new(b.clone()),
+                    _ => return None,
+                },
+            }),
+            _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
     let seen = array(field(v, 8))?
@@ -923,6 +1123,9 @@ fn state_of(v: &Value) -> Option<State> {
             .map(|x| fixed(Some(x)))
             .collect::<Option<Vec<_>>>()?,
         seen,
+        parked,
+        next_sequence: uint(field(v, 10))?,
+        entries,
     })
 }
 
@@ -963,9 +1166,9 @@ impl Store {
                 note(
                     "groups slots: the saved state is another link's or unreadable; starting over",
                 );
-                State::default()
+                State::fresh()
             }),
-            Err(_) => State::default(),
+            Err(_) => State::fresh(),
         }
     }
 
@@ -987,6 +1190,10 @@ impl Store {
 pub struct Slots {
     store: Store,
     inner: tokio::sync::Mutex<Inner>,
+    /// Raised by every [`Slots::forget`], under this lock, which every save
+    /// takes too: an op that began before it saves nothing and answers
+    /// `link_moved`, and the next op starts from nothing.
+    epoch: std::sync::Mutex<u64>,
     /// The one retry scheduled after `rate_limited`, if any: a new publish
     /// or a new link cancels it.
     retry: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
@@ -994,6 +1201,8 @@ pub struct Slots {
 
 #[derive(Default)]
 struct Inner {
+    /// The forget epoch this state was loaded in.
+    epoch: u64,
     link: Option<[u8; ID_LEN]>,
     state: State,
     cache: BTreeMap<[u8; ID_LEN], Cached>,
@@ -1016,6 +1225,7 @@ impl Slots {
         Self {
             store: Store::in_dir(dir),
             inner: tokio::sync::Mutex::new(Inner::default()),
+            epoch: std::sync::Mutex::new(0),
             retry: std::sync::Mutex::new(None),
         }
     }
@@ -1025,10 +1235,13 @@ impl Slots {
     /// longer holds).
     pub fn forget(&self) {
         self.cancel_retry();
+        let mut epoch = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        *epoch += 1;
         self.store.forget();
-        if let Ok(mut inner) = self.inner.try_lock() {
-            *inner = Inner::default();
-        }
+    }
+
+    fn epoch(&self) -> u64 {
+        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Writers that left the list: what was read of them (their pending
@@ -1073,8 +1286,10 @@ impl Slots {
     /// The state of `run`'s link, loaded once per link.
     async fn lock<D: Dir + Sync>(&self, run: &Run<'_, D>) -> tokio::sync::MutexGuard<'_, Inner> {
         let mut inner = self.inner.lock().await;
-        if inner.link != Some(run.link) {
+        let epoch = self.epoch();
+        if inner.link != Some(run.link) || inner.epoch != epoch {
             *inner = Inner {
+                epoch,
                 link: Some(run.link),
                 state: self.store.load(run.key),
                 cache: BTreeMap::new(),
@@ -1087,14 +1302,30 @@ impl Slots {
     fn saver<'a, D: Dir + Sync>(
         &'a self,
         run: &'a Run<'_, D>,
+        began: u64,
     ) -> impl FnMut(&State) -> Result<(), GroupsError> + Send + 'a {
         move |s: &State| {
-            if (run.still)() {
+            let epoch = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+            if *epoch == began && (run.still)() {
                 self.store.save(run.key, s)
             } else {
                 Err(GroupsError::Moved)
             }
         }
+    }
+
+    /// An op's answer, unless a forget came while it ran: then `link_moved`
+    /// and the state is read again (from nothing) by the next op.
+    fn settle<T>(&self, inner: &mut Inner, out: Result<T, GroupsError>) -> Result<T, GroupsError> {
+        if self.epoch() != inner.epoch {
+            *inner = Inner::default();
+            return Err(GroupsError::Moved);
+        }
+        if out.is_err() {
+            // Read again from what was saved.
+            inner.link = None;
+        }
+        out
     }
 
     pub(crate) async fn publish<D: Dir + Sync>(
@@ -1104,7 +1335,7 @@ impl Slots {
         issued: &[EndpointId],
     ) -> Result<Published, GroupsError> {
         let mut inner = self.lock(run).await;
-        let mut save = self.saver(run);
+        let mut save = self.saver(run, inner.epoch);
         let out = publish(
             run.dir,
             run.view,
@@ -1115,20 +1346,34 @@ impl Slots {
             issued,
         )
         .await;
-        if out.is_err() {
-            // Read again from what was saved.
-            inner.link = None;
-        }
-        out
+        self.settle(&mut inner, out)
+    }
+
+    /// [`rotate`] for `run`'s link.
+    pub(crate) async fn rotate<D: Dir + Sync>(
+        &self,
+        run: &Run<'_, D>,
+    ) -> Result<bool, GroupsError> {
+        let mut inner = self.lock(run).await;
+        let mut save = self.saver(run, inner.epoch);
+        let out = rotate(
+            run.dir,
+            run.view,
+            run.agreement,
+            &mut inner.state,
+            &mut save,
+        )
+        .await;
+        self.settle(&mut inner, out)
     }
 
     pub(crate) async fn read<D: Dir + Sync>(
         &self,
         run: &Run<'_, D>,
         only: Option<&[EndpointId]>,
-    ) -> Result<Vec<WriterRead>, GroupsError> {
+    ) -> Result<ReadPass, GroupsError> {
         let mut inner = self.lock(run).await;
-        let mut save = self.saver(run);
+        let mut save = self.saver(run, inner.epoch);
         let Inner { state, cache, .. } = &mut *inner;
         let out = read(
             run.dir,
@@ -1140,10 +1385,7 @@ impl Slots {
             only,
         )
         .await;
-        if out.is_err() {
-            inner.link = None;
-        }
-        out
+        self.settle(&mut inner, out)
     }
 }
 

@@ -514,16 +514,16 @@ pub struct Account {
     list_timer: Mutex<Option<(u64, tokio::task::AbortHandle)>>,
     /// Groups slots (`groups.slots.*`), kept per link.
     pub groups: super::groups_slots::Slots,
-    /// The last `account.groups.list {fresh: true}` fetch, shared with the
-    /// requests that waited for it ([`Account::coalesced`]).
-    #[allow(clippy::type_complexity)]
-    fresh: tokio::sync::Mutex<Option<([u8; CHALLENGE_LEN], Result<FreshList, Failure>)>>,
-    /// How many such fetches have finished.
-    fresh_done: std::sync::atomic::AtomicU64,
+    /// The fresh fetches in flight, one per challenge, shared with the
+    /// requests for the same challenge ([`Account::coalesced`]).
+    fresh: Mutex<std::collections::HashMap<[u8; CHALLENGE_LEN], FreshCell>>,
     /// Raised whenever the online list's members change or it goes, for
     /// Groups slot reading.
     list_changed: tokio::sync::watch::Sender<u64>,
 }
+
+/// One fresh fetch, awaited by every request for its challenge.
+type FreshCell = Arc<tokio::sync::Mutex<Option<Result<FreshList, Failure>>>>;
 
 /// A device list fetched from Plus and verified just now, for
 /// `account.groups.list {fresh: true}`. Never kept as the online list.
@@ -649,8 +649,7 @@ impl Account {
             chain: Mutex::new(None),
             list_timer: Mutex::new(None),
             groups: super::groups_slots::Slots::in_dir(dir),
-            fresh: tokio::sync::Mutex::new(None),
-            fresh_done: std::sync::atomic::AtomicU64::new(0),
+            fresh: Mutex::new(std::collections::HashMap::new()),
             list_changed: tokio::sync::watch::channel(0).0,
         })
     }
@@ -790,9 +789,7 @@ impl Account {
 
     /// The online list, its chain, the last fresh fetch and the timer go.
     fn drop_online(&self) {
-        if let Ok(mut last) = self.fresh.try_lock() {
-            *last = None;
-        }
+        self.fresh.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if self
             .online
             .lock()
@@ -940,9 +937,10 @@ impl Account {
         fresh_answer(fetched, tag, link)
     }
 
-    /// Run `fetch`, unless a fetch for the same `challenge` that finished
-    /// while this request waited for the lock answers it already:
-    /// concurrent requests for one challenge share one fetch.
+    /// Run `fetch` for `challenge`, unless one for the same challenge is in
+    /// flight: then its answer. Fetches for other challenges never wait for
+    /// this one. A finished fetch leaves nothing behind, and
+    /// [`Account::drop_online`] forgets every one in flight.
     async fn coalesced<F, Fut>(
         &self,
         challenge: [u8; CHALLENGE_LEN],
@@ -952,18 +950,23 @@ impl Account {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<FreshList, Failure>>,
     {
-        let seen = self.fresh_done.load(Ordering::SeqCst);
-        let mut last = self.fresh.lock().await;
-        if self.fresh_done.load(Ordering::SeqCst) != seen {
-            if let Some((c, shared)) = last.as_ref() {
-                if *c == challenge {
-                    return shared.clone();
-                }
-            }
+        let cell = self
+            .fresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(challenge)
+            .or_default()
+            .clone();
+        let mut slot = cell.lock().await;
+        if let Some(answer) = slot.as_ref() {
+            return answer.clone();
         }
         let answer = fetch().await;
-        *last = Some((challenge, answer.clone()));
-        self.fresh_done.fetch_add(1, Ordering::SeqCst);
+        *slot = Some(answer.clone());
+        let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
+        if fresh.get(&challenge).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+            fresh.remove(&challenge);
+        }
         answer
     }
 
@@ -3564,6 +3567,68 @@ mod tests {
         assert!(a.is_err() && b.is_err() && c.is_err());
         // A request that comes after it finished fetches again.
         let _ = account.coalesced([1; CHALLENGE_LEN], fetch).await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn groups_slots_fresh_fetches_for_other_challenges_run_side_by_side() {
+        let dir = temp_dir("groups-fresh-parallel");
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
+        let running = std::sync::atomic::AtomicUsize::new(0);
+        let most = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = || async {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            Err::<FreshList, _>(Failure::Bad("no list".into()))
+        };
+        let _ = tokio::join!(
+            account.coalesced([1; CHALLENGE_LEN], fetch),
+            account.coalesced([2; CHALLENGE_LEN], fetch),
+            account.coalesced([3; CHALLENGE_LEN], fetch)
+        );
+        assert_eq!(
+            most.load(Ordering::SeqCst),
+            3,
+            "no fetch waited for another"
+        );
+        assert!(
+            account.fresh.lock().unwrap().is_empty(),
+            "nothing left behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn groups_slots_drop_online_forgets_fresh_fetches_in_flight() {
+        let dir = temp_dir("groups-fresh-drop");
+        let account = Account::new(&dir, KeyStorage::InsecureFile, "test", None);
+        let gate = tokio::sync::Notify::new();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let slow = || async {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            gate.notified().await;
+            Err::<FreshList, _>(Failure::NotLinked)
+        };
+        let first = account.coalesced([1; CHALLENGE_LEN], slow);
+        let check = async {
+            tokio::task::yield_now().await;
+            assert_eq!(account.fresh.lock().unwrap().len(), 1);
+            // Unlinked meanwhile: nothing of it is kept for the next request.
+            account.drop_online();
+            assert!(account.fresh.lock().unwrap().is_empty());
+            gate.notify_one();
+        };
+        let (answer, ()) = tokio::join!(first, check);
+        assert!(matches!(answer, Err(Failure::NotLinked)));
+        // The same challenge after the drop fetches anew.
+        let again = || async {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Err::<FreshList, _>(Failure::Bad("no list".into()))
+        };
+        let _ = account.coalesced([1; CHALLENGE_LEN], again).await;
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
