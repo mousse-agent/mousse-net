@@ -485,8 +485,9 @@ async fn read(
     }
 }
 
-/// How long a connect may go without a `dir` frame before every listed
-/// writer is read once (an older Plus sends none). One sleep per connect.
+/// How long a connect may go without any `dir` frame (a writer's, or the
+/// end of the replay) before every listed writer is read once: only an
+/// older Plus sends none. One sleep per connect, cancelled by any frame.
 const DIR_SETTLE: Duration = Duration::from_secs(3);
 
 type Sleep = Pin<Box<tokio::time::Sleep>>;
@@ -510,7 +511,7 @@ fn listed(
 pub async fn watch_dir(shared: Arc<Shared>) {
     use crate::plus::groups::StreamSignal;
     use crate::plus::groups_dir::{changed_event, DirWatch};
-    use mousse_plus_client::events::GroupsStreamState;
+    use mousse_plus_client::events::{DirFrame, GroupsStreamState};
     use tokio::sync::broadcast::error::RecvError;
 
     let (Some(account), Some(plus)) = (
@@ -556,7 +557,16 @@ pub async fn watch_dir(shared: Arc<Shared>) {
                             settle = None;
                             Vec::new()
                         }
-                        StreamSignal::Dir(c) => watch.dir(c.writer, c.seq, &l).into_iter().collect(),
+                        // Any `dir` frame on a connect: Plus serves them, no
+                        // fallback read of every writer.
+                        StreamSignal::Dir(DirFrame::Writer(c)) => {
+                            settle = None;
+                            watch.dir(c.writer, c.seq, &l).into_iter().collect()
+                        }
+                        StreamSignal::Dir(DirFrame::ReplayEnd) => {
+                            settle = None;
+                            watch.replay_end(&l)
+                        }
                     }
                 }
                 Err(RecvError::Lagged(_)) => watch.lagged(&listed(&shared, &account, &plus)),

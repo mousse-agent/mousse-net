@@ -167,3 +167,93 @@ fn groups_slots_changed_events_carry_no_group_or_secret_data() {
     assert_eq!(v["writer"], mousse_net_io::store::hex(&A));
     assert_eq!(v["ev"], "groups.slots.changed");
 }
+
+/// A watch past its first connect that has seen `values` (all read whole).
+fn watch_with(l: &BTreeSet<Writer>, values: &[(Writer, u64)]) -> DirWatch {
+    let mut w = settled_watch(l);
+    for (x, seq) in values {
+        if let Some(x) = w.dir(*x, *seq, l) {
+            w.done(x, true);
+        }
+    }
+    w.disconnected();
+    w
+}
+
+#[test]
+fn groups_slots_a_marker_with_no_writer_frames_reads_writers_whose_slots_went() {
+    let l = listed(&[A, B]);
+    let mut w = watch_with(&l, &[(A, 4)]);
+    w.connecting();
+    assert!(w.connected(&l).is_empty());
+    // Nothing replayed: A's slots are gone (0), B had none (0 = 0).
+    assert_eq!(w.replay_end(&l), vec![A]);
+    w.done(A, true);
+    assert_eq!(w.seq(&A), None, "its state is dropped");
+    assert!(w.settled(&l).is_empty(), "the marker cancels the fallback");
+}
+
+#[test]
+fn groups_slots_a_marker_after_replay_frames_reads_only_the_changed_writers() {
+    let l = listed(&[A, B, C]);
+    let mut w = watch_with(&l, &[(A, 2), (B, 5), (C, 1)]);
+    w.connecting();
+    assert!(w.connected(&l).is_empty());
+    assert_eq!(w.dir(A, 2, &l), None, "A unchanged");
+    assert_eq!(w.dir(B, 6, &l), Some(B), "B changed: read at once");
+    w.done(B, true);
+    // C sent no frame: it fell to 0.
+    assert_eq!(w.replay_end(&l), vec![C]);
+}
+
+#[test]
+fn groups_slots_a_new_plus_reads_only_changed_writers_per_connect() {
+    let l = listed(&[A, B]);
+    let mut w = watch_with(&l, &[(A, 1), (B, 1)]);
+    w.connecting();
+    assert!(w.connected(&l).is_empty());
+    assert_eq!(w.dir(A, 1, &l), None);
+    assert_eq!(w.dir(B, 1, &l), None);
+    assert!(w.replay_end(&l).is_empty(), "nothing changed: nothing read");
+    assert!(w.settled(&l).is_empty());
+}
+
+#[test]
+fn groups_slots_an_older_plus_falls_back_to_reading_every_writer() {
+    let l = listed(&[A, B]);
+    let mut w = watch_with(&l, &[(A, 1)]);
+    w.connecting();
+    assert!(w.connected(&l).is_empty());
+    // No `dir` frame of any kind within the settle wait.
+    assert_eq!(w.settled(&l), vec![A, B]);
+}
+
+#[test]
+fn groups_slots_a_late_marker_after_the_fallback_reads_nothing_twice() {
+    let l = listed(&[A, B]);
+    let mut w = watch_with(&l, &[(A, 3)]);
+    w.connecting();
+    w.connected(&l);
+    for x in w.settled(&l) {
+        w.done(x, true);
+    }
+    // The replay comes late, with A unchanged and B never written.
+    assert_eq!(w.dir(A, 3, &l), None);
+    assert!(w.replay_end(&l).is_empty(), "no second read");
+}
+
+#[test]
+fn groups_slots_a_restart_marker_reads_every_listed_writer_once() {
+    let l = listed(&[A, B]);
+    let mut w = DirWatch::new();
+    w.connecting();
+    // The replay can end before the first `groups` frame.
+    assert_eq!(w.replay_end(&l), vec![A, B]);
+    for x in [A, B] {
+        w.done(x, true);
+    }
+    assert!(
+        w.connected(&l).is_empty(),
+        "read once, not again on connect"
+    );
+}

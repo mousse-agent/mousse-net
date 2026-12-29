@@ -749,6 +749,9 @@ async fn dir_frames_reach_their_own_receiver_in_order() {
                     let _ = write_chunk(&mut s, &groups_frame(1)).await;
                     let _ = write_chunk(&mut s, &dir_frame(3, 5)).await;
                     let _ = write_chunk(&mut s, &dir_frame(1, 6)).await;
+                    let end =
+                        encode_frame(vec![(1, Value::Text("dir".into())), (2, Value::Uint(0))]);
+                    let _ = write_chunk(&mut s, &end).await;
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 }
                 other => panic!("unexpected path {other}"),
@@ -758,10 +761,22 @@ async fn dir_frames_reach_their_own_receiver_in_order() {
 
     let (plus, dir) = open_linked_plus(&url);
     let (handle, mut rx, mut dirs) = GroupsEvents::start_with_dir(plus).unwrap();
-    let first = dirs.recv().await.unwrap();
-    assert_eq!((first.writer, first.seq), ([5; 16], 3));
-    let second = dirs.recv().await.unwrap();
-    assert_eq!((second.writer, second.seq), ([6; 16], 1));
+    use mousse_plus_client::events::{DirChange, DirFrame};
+    assert_eq!(
+        dirs.recv().await.unwrap(),
+        DirFrame::Writer(DirChange {
+            writer: [5; 16],
+            seq: 3
+        })
+    );
+    assert_eq!(
+        dirs.recv().await.unwrap(),
+        DirFrame::Writer(DirChange {
+            writer: [6; 16],
+            seq: 1
+        })
+    );
+    assert_eq!(dirs.recv().await.unwrap(), DirFrame::ReplayEnd);
     // Dir frames are not stream states.
     while let Ok(ev) = rx.try_recv() {
         assert!(matches!(

@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use mousse_plus_client::events::{DirChange, GroupsEvents, GroupsStreamEvent, GroupsStreamState};
+use mousse_plus_client::events::{DirFrame, GroupsEvents, GroupsStreamEvent, GroupsStreamState};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -18,8 +18,8 @@ use super::Plus;
 pub enum StreamSignal {
     /// The stream's state changed (or a `groups` frame came).
     State(GroupsStreamState),
-    /// A `dir` frame.
-    Dir(DirChange),
+    /// A `dir` frame: a writer's counter, or the end of the opening replay.
+    Dir(DirFrame),
 }
 
 /// Handle held by [`crate::engine::Engine`] so `plus.groups.nudge` can wake the
@@ -109,13 +109,13 @@ pub async fn run(
     let mut link_rx = plus.link_watch();
     let mut current_gen: Option<u64> = None;
     let mut current_rx: Option<mpsc::UnboundedReceiver<GroupsStreamEvent>> = None;
-    let mut dir_rx: Option<mpsc::UnboundedReceiver<DirChange>> = None;
+    let mut dir_rx: Option<mpsc::UnboundedReceiver<DirFrame>> = None;
 
     let sync_link = |controller: &Arc<GroupsController>,
                      plus: &Arc<Plus>,
                      current_gen: &mut Option<u64>,
                      current_rx: &mut Option<mpsc::UnboundedReceiver<GroupsStreamEvent>>,
-                     dir_rx: &mut Option<mpsc::UnboundedReceiver<DirChange>>| {
+                     dir_rx: &mut Option<mpsc::UnboundedReceiver<DirFrame>>| {
         let next = plus.link_generation();
         if next == *current_gen {
             return;

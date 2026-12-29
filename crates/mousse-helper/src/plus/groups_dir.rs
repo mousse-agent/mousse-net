@@ -7,10 +7,17 @@
 //! - A `dir` frame `{seq, writer}` for a writer on the online-verified
 //!   list whose value differs from the last one seen (lower included) asks
 //!   for a read of that writer. Writers off the list are ignored.
+//! - Each stream opens with a replay of every writer's value, ended by a
+//!   marker (`{1: "dir", 2: 0}`, sent even with no writer frame). On the
+//!   marker every listed writer's replayed value (0 when no frame came for
+//!   it) is compared with the last one seen, and read when they differ. A
+//!   value that fell to 0 (the writer's slots are gone) is read, which
+//!   shows `none`, and its last value is forgotten.
 //! - The first connect of this helper run reads every listed writer once
-//!   (a restart: nothing seen yet). On a later connect, if no `dir` frame
-//!   came by the time it settles (an older Plus), every listed writer is
-//!   read once; silence never counts as "no change".
+//!   (a restart: nothing seen yet). If no `dir` frame of any kind comes by
+//!   the time a connect settles (an older Plus), every listed writer is
+//!   read once; silence never counts as "no change". A marker after that
+//!   reads only writers whose value differs.
 //! - A failed read (Plus error, incomplete book) keeps that writer dirty:
 //!   it is read again on its next frame, the next connect, or the next
 //!   list change. Nothing here repeats on a timer.
@@ -38,6 +45,8 @@ pub struct DirWatch {
     /// On this connect: a `dir` frame came; every writer was read.
     saw_dir: bool,
     read_all: bool,
+    /// The values replayed on this connect.
+    replayed: BTreeMap<Writer, u64>,
 }
 
 impl DirWatch {
@@ -50,6 +59,7 @@ impl DirWatch {
         self.connected = false;
         self.saw_dir = false;
         self.read_all = false;
+        self.replayed.clear();
     }
 
     /// The stream dropped.
@@ -93,10 +103,38 @@ impl DirWatch {
             return None;
         }
         self.saw_dir = true;
+        self.replayed.insert(writer, seq);
         if self.last.insert(writer, seq) != Some(seq) {
             self.dirty.insert(writer);
         }
         self.dirty.contains(&writer).then_some(writer)
+    }
+
+    /// The end of the opening replay: every listed writer whose replayed
+    /// value (0 without a frame) differs from the last one seen is read,
+    /// with every writer still dirty. On the first connect of the watch,
+    /// every listed writer.
+    pub fn replay_end(&mut self, listed: &BTreeSet<Writer>) -> Vec<Writer> {
+        self.saw_dir = true;
+        if !self.started {
+            self.started = true;
+            return self.all(listed);
+        }
+        for w in listed {
+            let replayed = self.replayed.get(w).copied().unwrap_or(0);
+            let last = self.last.get(w).copied().unwrap_or(0);
+            if replayed == last {
+                continue;
+            }
+            if replayed == 0 {
+                // Its slots are gone: read once (`none`), then nothing kept.
+                self.last.remove(w);
+            } else {
+                self.last.insert(*w, replayed);
+            }
+            self.dirty.insert(*w);
+        }
+        self.retry(listed)
     }
 
     /// The online-verified list changed (or went): writers that left are
