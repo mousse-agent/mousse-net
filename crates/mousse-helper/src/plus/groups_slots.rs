@@ -416,7 +416,7 @@ pub struct Cached {
 }
 
 fn sort(entries: &mut [Entry]) {
-    entries.sort_by(|a, b| (a.group, a.member).cmp(&(b.group, b.member)));
+    entries.sort_by_key(|e| (e.group, e.member));
 }
 
 fn digest(entries: &[Entry]) -> [u8; 32] {
