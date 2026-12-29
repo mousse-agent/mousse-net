@@ -15,6 +15,9 @@
 //!   signed by that computer's identity key and built only by
 //!   [`IdentityRecord::account_approval`]. [`verify_approval`] checks it
 //!   against a [`VerifiedList`].
+//! - **Fresh-check proof** (`mousse-plus-fresh-v1`, [`fresh`]): Plus's
+//!   signature that it answered one endpoint's list request carrying a
+//!   Groups server's one-time challenge.
 //! - **Pair material** (§7.1): the pair secret a client app and a computer
 //!   both derive by ECDH, and the client's caller key for that computer.
 //!
@@ -1410,6 +1413,8 @@ pub fn caller_key(pair: &PairSecret) -> SoftwareKey {
     // 256 misses in a row has probability about 2^-8192.
     unreachable!("no valid P-256 scalar in 256 HKDF outputs")
 }
+
+pub mod fresh;
 
 #[cfg(test)]
 mod tests;
