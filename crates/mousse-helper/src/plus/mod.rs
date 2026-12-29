@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod groups;
+pub mod groups_slots;
 pub mod keys;
 pub mod lease;
 pub mod shared_allow;

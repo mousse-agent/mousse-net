@@ -41,3 +41,36 @@ env = { RUSTFLAGS = '--cfg mousse_control="groups-device-unsigned"' }
 name = "groups-slot-unbound"
 breaks = "a recipient slot counts whatever writer, reader or account it names, so a slot sealed for another computer or written by this one is accepted"
 env = { RUSTFLAGS = '--cfg mousse_control="groups-slot-unbound"' }
+
+[[check]]
+id = "groups.helper-slots"
+title = "Groups slots on a computer: only computers on the list verified online in this run, not blocked and not past not after, are written to or read; chunks before recipient slots before deletes; rotation when a reader leaves; quota keeps the old book whole; one rate-limit retry; state sealed per link; no secret in errors, logs or Debug"
+plan = "mousse-spaces docs/groups-account-devices.md §6, Outage boundaries"
+targets = ["linux-x64", "macos-arm64", "windows-x64"]
+judge = "cargo-test"
+min_tests = 16
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "--no-fail-fast", "groups_slots"]
+
+[[check.local]]
+target = "macos-arm64"
+host = "macos-aarch64"
+command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "--no-fail-fast", "groups_slots"]
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-helper", "--bin", "mousse-helper", "--no-fail-fast", "groups_slots"]
+
+[[check.control]]
+name = "groups-slots-ineligible"
+breaks = "a blocked computer is written to and read like any other computer of the account"
+env = { RUSTFLAGS = '--cfg mousse_control="groups-slots-ineligible"' }
+
+[[check.control]]
+name = "groups-list-past-expiry"
+breaks = "a device list past its not after still authorizes Groups slot writes and reads"
+env = { RUSTFLAGS = '--cfg mousse_control="groups-list-past-expiry"' }
