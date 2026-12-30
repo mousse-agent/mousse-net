@@ -254,6 +254,10 @@ pub(crate) fn keychain_unlocked(
 #[cfg(unix)]
 pub use imp::current_uid;
 
+/// The SID of the user this process runs as, as text (`S-1-5-...`).
+#[cfg(windows)]
+pub use imp::user_sid as current_user_sid;
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
@@ -306,7 +310,7 @@ mod imp {
     }
 
     /// The current user's SID as text (`S-1-5-...`).
-    fn user_sid() -> io::Result<String> {
+    pub fn user_sid() -> io::Result<String> {
         let mut token: HANDLE = null_mut();
         // SAFETY: valid out pointer; the pseudo handle needs no closing.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {

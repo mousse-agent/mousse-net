@@ -115,6 +115,16 @@ impl Origin {
         })
     }
 
+    /// The origin the device mark is bound to ([`crate::proto::device_mark`]):
+    /// `scheme://host[:port]` with the scheme and host in lowercase, IPv6
+    /// hosts in brackets, and the port only when it is not the scheme's
+    /// default (443, or 80 for `http`). Spellings of one configured URL
+    /// that reach the same Plus give the same text.
+    pub fn mark_origin(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}", self.authority().to_ascii_lowercase())
+    }
+
     fn authority(&self) -> String {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
@@ -796,6 +806,32 @@ mod tests {
         assert_eq!(o.authority(), "plus.example:8443");
         let o = Origin::parse("https://plus.example").unwrap();
         assert_eq!((o.port, o.authority()), (443, "plus.example".to_string()));
+    }
+
+    /// The device mark's origin: lowercase, the default port left out,
+    /// whatever spelling the URL was configured with.
+    #[test]
+    fn the_mark_origin_is_one_text_per_plus() {
+        for (url, origin) in [
+            ("https://plus.example.com", "https://plus.example.com"),
+            ("https://Plus.Example.COM/", "https://plus.example.com"),
+            ("https://plus.example.com:443", "https://plus.example.com"),
+            ("https://plus.example.com:0443", "https://plus.example.com"),
+            (
+                "https://plus.example.com:8443",
+                "https://plus.example.com:8443",
+            ),
+            ("https://[2001:DB8::1]:443", "https://[2001:db8::1]"),
+            ("https://[2001:db8::1]:8443", "https://[2001:db8::1]:8443"),
+        ] {
+            assert_eq!(Origin::parse(url).unwrap().mark_origin(), origin, "{url}");
+        }
+        if cfg!(debug_assertions) {
+            let o = Origin::parse("http://127.0.0.1:80").unwrap();
+            assert_eq!(o.mark_origin(), "http://127.0.0.1");
+            let o = Origin::parse("http://localhost:8080/").unwrap();
+            assert_eq!(o.mark_origin(), "http://localhost:8080");
+        }
     }
 
     /// Gives fixed addresses for any name.

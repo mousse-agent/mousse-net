@@ -257,3 +257,96 @@ fn plus_sign_in_through_the_browser_with_a_returned_or_pasted_code() {
         assert!(!log.contains(v.as_str()), "a verifier in helper.log");
     }
 }
+
+/// The machine id the helper reads on Linux: `/etc/machine-id`, else
+/// `/var/lib/dbus/machine-id`, trimmed.
+#[cfg(target_os = "linux")]
+fn linux_machine_id() -> Option<String> {
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            let id = text.trim();
+            (!id.is_empty() && id != "uninitialized").then(|| id.to_owned())
+        })
+}
+
+/// Wait until `helper.log` has `text`.
+#[cfg(target_os = "linux")]
+fn logged(end: &Endpoint, text: &str) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        let log = end.log();
+        if log.contains(text) || started.elapsed() > Duration::from_secs(10) {
+            return log;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A computer with account access on signs in with its device mark
+/// (`link/start` key 7): this computer's machine id and uid, the scope the
+/// app gave, kind 1 and the Plus origin. Without `--device-scope` no mark
+/// goes and the log says why without any id; with account access off no
+/// mark goes either.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_computer_sign_in_sends_its_device_mark() {
+    use mousse_plus_client::proto::{device_mark, length_prefixed};
+    let standin = PlusStandIn::start();
+    let url = standin.url();
+    let scope = "default:/home/ana/.mousse";
+    let on = [
+        ("PLUS_URL", url.as_str()),
+        ("PLUS_RETRY_FIRST_MS", "100"),
+        ("ACCOUNT_ACCESS", "1"),
+    ];
+    let machine = linux_machine_id();
+    let want = machine.as_ref().map(|machine| {
+        let uid = mousse_net_io::private::current_uid().to_string();
+        let source = length_prefixed(&[machine.as_bytes(), uid.as_bytes()]).unwrap();
+        device_mark(&url, 1, &source, scope.as_bytes()).unwrap()
+    });
+
+    let end = Endpoint::init("plusmark");
+    let mut app = end.app_args("plus", &on, &["--device-scope", scope]);
+    app.hello();
+    let link = app.call("plus.link.start", json!({}));
+    assert_eq!(standin.link_start_marks(), vec![want]);
+    assert!(standin.approve(&approval(&link)).is_some());
+    app.event("plus.link", |m| m["state"] == "approved");
+    drop(app);
+
+    // No scope: no mark, and the log says so once, naming no id.
+    let bare = Endpoint::init("plusnomark");
+    let mut app = bare.app("plus", &on);
+    app.hello();
+    app.call("plus.link.start", json!({}));
+    assert_eq!(standin.link_start_marks()[1], None);
+    let log = logged(&bare, "no device mark");
+    assert_eq!(
+        log.matches("Plus link: no device mark (no --device-scope given)")
+            .count(),
+        1,
+        "{log}"
+    );
+    if let Some(machine) = &machine {
+        assert!(
+            !log.contains(machine.as_str()),
+            "the machine id in helper.log"
+        );
+    }
+    drop(app);
+
+    // Account access off: no kind, so no mark, scope or not.
+    let off = Endpoint::init("plusoffmark");
+    let env = [
+        ("PLUS_URL", url.as_str()),
+        ("PLUS_RETRY_FIRST_MS", "100"),
+        ("ACCOUNT_ACCESS", "0"),
+    ];
+    let mut app = off.app_args("plus", &env, &["--device-scope", scope]);
+    app.hello();
+    app.call("plus.link.start", json!({}));
+    assert_eq!(standin.link_start_marks(), vec![want, None, None]);
+}
