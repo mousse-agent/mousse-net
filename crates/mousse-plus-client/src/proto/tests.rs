@@ -688,5 +688,6 @@ fn dir_reclaim_a_reservation_answer_is_read_and_a_bad_nonce_refused() {
         }
     );
     assert!(Reservation::from_answer(&answer(&[])).is_err());
-    assert!(Reservation::from_answer(&answer(&[7; 65])).is_err());
+    assert!(Reservation::from_answer(&answer(&[7; 15])).is_err());
+    assert!(Reservation::from_answer(&answer(&[7; 17])).is_err());
 }

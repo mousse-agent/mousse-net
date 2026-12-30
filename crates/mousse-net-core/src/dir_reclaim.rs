@@ -21,8 +21,8 @@
 //!   `{1: record, 2: raw signature}`.
 //!
 //! Record keys: 1 `mousse-dir-reclaim-v1`, 2 slot id (32), 3 account id
-//! (16), 4 endpoint id (16), 5 operation (`"put"` or `"delete"`), 6 nonce,
-//! 7 SHA-256 of the new ciphertext (a put only).
+//! (16), 4 endpoint id (16), 5 operation (`"put"` or `"delete"`), 6 nonce
+//! (16), 7 SHA-256 of the new ciphertext (32; a put only).
 
 use std::fmt;
 
@@ -36,8 +36,8 @@ use crate::relay_endpoint::derive_key;
 pub const RECLAIM_KEY_INFO: &str = "mousse-dir-reclaim-key-v1";
 /// Domain of a reclaim proof record (key 1).
 pub const RECLAIM_DOMAIN: &str = "mousse-dir-reclaim-v1";
-/// The longest nonce a proof carries.
-pub const NONCE_MAX: usize = 64;
+/// The length of a reservation's nonce.
+pub const NONCE_LEN: usize = 16;
 
 /// The reclaim key of the host pairing slot `slot`, from the relay seed.
 pub fn reclaim_key(seed: &[u8; 32], slot: &[u8; 32]) -> Result<SoftwareKey, KeyError> {
@@ -95,7 +95,7 @@ pub enum ReclaimError {
     /// Key 1 is not [`RECLAIM_DOMAIN`].
     Domain,
     /// An operation other than `put` or `delete`, a put without its
-    /// content hash or a delete with one, or a nonce empty or too long.
+    /// content hash or a delete with one, or a nonce not 16 bytes.
     Shape,
     /// The signature does not verify under the slot's reclaim key.
     BadSignature(SignatureError),
@@ -197,10 +197,7 @@ impl Reclaim {
             Some(_) => return Err(FieldError::WrongType(7).into()),
         };
         f.finish()?;
-        if nonce.is_empty()
-            || nonce.len() > NONCE_MAX
-            || (op == ReclaimOp::Put) != content.is_some()
-        {
+        if nonce.len() != NONCE_LEN || (op == ReclaimOp::Put) != content.is_some() {
             return Err(ReclaimError::Shape);
         }
         Ok(Self {

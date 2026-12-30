@@ -652,8 +652,9 @@ pub fn dir_reserve_request(slot: &[u8; 32]) -> Vec<u8> {
     map(vec![(1, bytes(slot))])
 }
 
-/// A reserved slot's one-time nonce, from `dir/reserve`'s answer `{1:
-/// nonce, 2: reserved until}`.
+/// A reserved slot's nonce, from `dir/reserve`'s answer `{1: nonce (16),
+/// 2: reserved until (Unix ms)}`: fixed for the reservation's life, ended
+/// by a valid proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reservation {
     pub nonce: Vec<u8>,
@@ -664,7 +665,7 @@ impl Reservation {
     /// Read `dir/reserve`'s answer.
     pub fn from_answer(answer: &Answer) -> Result<Self, BadAnswer> {
         let nonce = answer.bytes(1)?;
-        if nonce.is_empty() || nonce.len() > mousse_net_core::dir_reclaim::NONCE_MAX {
+        if nonce.len() != mousse_net_core::dir_reclaim::NONCE_LEN {
             return Err(BadAnswer("reservation nonce length".into()));
         }
         Ok(Self {

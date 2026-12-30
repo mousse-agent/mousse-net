@@ -176,6 +176,14 @@ fn dir_reclaim_records_that_do_not_fit_their_operation_are_refused() {
         Reclaim::decode(&no_nonce.to_cbor()),
         Err(ReclaimError::Shape)
     );
+    let short_nonce = Reclaim {
+        nonce: vec![0x4e; 15],
+        ..put()
+    };
+    assert_eq!(
+        Reclaim::decode(&short_nonce.to_cbor()),
+        Err(ReclaimError::Shape)
+    );
     // Another record kind is not a proof.
     let mut other = cbor::decode(&put().to_cbor()).unwrap();
     if let Value::Map(m) = &mut other {

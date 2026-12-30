@@ -72,7 +72,7 @@ impl Plus {
     /// `POST /v1/dir/put` of a slot this endpoint owns (or, with a proof,
     /// takes back). With `reclaim`, at [`DIR_RECLAIM_MINOR`] carrying the
     /// reclaim key (and proof); a `version` answer sends it once more as a
-    /// plain write. Each send has its own request id.
+    /// plain write (with its own request id).
     pub async fn dir_put(
         &self,
         slot: &[u8; 32],
@@ -97,6 +97,11 @@ impl Plus {
             Err(Failure::Plus(e)) if e.code == "version" => {
                 self.note_dir_reclaim_refused();
                 self.dir_send("/v1/dir/put", &plain(), 0).await
+            }
+            // A reclaim whose answer was lost: the same request id and body
+            // once more, which Plus answers as it answered the first.
+            Err(Failure::Transport(_)) if r.proof.is_some() => {
+                self.dir_send("/v1/dir/put", &body, DIR_RECLAIM_MINOR).await
             }
             other => other,
         }
