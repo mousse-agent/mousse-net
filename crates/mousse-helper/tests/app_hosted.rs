@@ -733,12 +733,14 @@ fn storm_report(fleet: &Fleet, a: &App) -> String {
         .lines()
         .filter(|l| {
             let lo = l.to_ascii_lowercase();
-            (lo.contains("account") || lo.contains("plus") || lo.contains("list"))
+            ["account", "plus", "list", "hosted", "mailbox", "relay"]
+                .iter()
+                .any(|w| lo.contains(w))
                 && !["token", "bearer", "secret", "key="]
                     .iter()
                     .any(|w| lo.contains(w))
         })
-        .take(60)
+        .take(120)
         .map(str::to_owned)
         .collect();
     format!(

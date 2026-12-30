@@ -890,10 +890,13 @@ impl State {
             Some(("1", minor)) => minor.parse::<u64>().ok(),
             _ => None,
         };
-        self.minors
-            .entry(req.path.clone())
-            .or_default()
-            .push(minor.unwrap_or(0));
+        // Once per request: a held request comes back here at every wake.
+        if req.deadline.is_none() {
+            self.minors
+                .entry(req.path.clone())
+                .or_default()
+                .push(minor.unwrap_or(0));
+        }
         if let (Some(m), Some(least)) = (minor, self.refuse_below.get(&req.path)) {
             if m < *least {
                 return Err(fail("version"));
