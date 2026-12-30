@@ -642,6 +642,31 @@ mod account {
         (out, started.elapsed())
     }
 
+    /// A device list request Plus holds is one request however long it is
+    /// held: the stand-in looks at a held request again every 25 ms, and
+    /// must not count each look, or a test that bounds device list requests
+    /// measures how long one request was held instead of how many were
+    /// sent (an account round held 100 s read as 4000 requests).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_request_counts_as_one_request() {
+        let standin = PlusStandIn::start();
+        let (computer, _, _d1) = member(&standin, AccountKind::Computer).await;
+        let list = computer.account_devices(None, 0).await.unwrap();
+        let (e, q, _) = order_of(&list);
+        let before = standin.request_count("/v1/account/devices");
+        // Held to the end of a two-second wait, then answered with the same
+        // list: about 80 looks at the stand-in, one request from the client.
+        let (out, took) = held(&computer, (e, q), 2, || {}).await;
+        let (_, q2, _) = order_of(&out.unwrap());
+        assert_eq!(q2, q, "nothing changed while it was held");
+        assert!(took >= Duration::from_millis(1500), "held: {took:?}");
+        assert_eq!(
+            standin.request_count("/v1/account/devices"),
+            before + 1,
+            "one held request"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_held_request_wakes_when_a_member_is_unlinked() {
         let standin = PlusStandIn::start();

@@ -668,11 +668,15 @@ impl State {
 
     /// One request → its answer, and whether the answer is to be lost.
     fn handle(&mut self, req: &Request) -> (Answer, bool) {
-        *self.counts.entry(req.path.clone()).or_default() += 1;
-        self.request_times
-            .entry(req.path.clone())
-            .or_default()
-            .push(Instant::now());
+        // A held request is handled again at every wake (every 25 ms): it
+        // is still one request, counted when it first came.
+        if req.deadline.is_none() {
+            *self.counts.entry(req.path.clone()).or_default() += 1;
+            self.request_times
+                .entry(req.path.clone())
+                .or_default()
+                .push(Instant::now());
+        }
         if req.path == "/v1/lease" {
             if let Ok(Value::Map(m)) = decode(&req.body) {
                 if let Some((_, Value::Bytes(id))) = m.iter().find(|(k, _)| *k == 1) {
