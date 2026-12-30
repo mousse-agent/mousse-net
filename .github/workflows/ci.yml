@@ -19,7 +19,7 @@ jobs:
       - run: cargo test --locked -p mousse-helper --test app_hosted --no-run
       - name: whole app_hosted binary, three times (load comparison)
         run: |
-          for i in 1 2 3; do
+          for i in 1 2 3 4 5; do
             echo "=== round $i ==="
-            cargo test --locked -p mousse-helper --test app_hosted -- --nocapture 2>&1 | grep -E "DIAG (count|dial)|^test |test result" || true
+            cargo test --locked -p mousse-helper --test app_hosted -- --nocapture 2>&1 | grep -E "DIAG|^test |test result" || true
           done
