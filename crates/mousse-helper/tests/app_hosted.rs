@@ -574,6 +574,21 @@ fn plus_hosted_a_new_link_gets_its_own_handle_blocks_and_mailbox() {
         eprintln!("DIAG count {path} = {}", fleet.plus.request_count(path));
     }
     eprintln!("DIAG dial result: {:?} last: {last}", up.as_ref().map(|u| u["route"]["kind"].clone()));
+    let pick = |s: String| -> String {
+        s.lines()
+            .filter(|l| {
+                let lo = l.to_ascii_lowercase();
+                (lo.contains("account") || lo.contains("plus") || lo.contains("groups") || lo.contains("list"))
+                    && !(lo.contains("token") || lo.contains("bearer") || lo.contains("secret") || lo.contains("key="))
+            })
+            .take(60)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    eprintln!("DIAGLOG hostA stderr:\n{}", pick(a2.err()).replace('\n', "\nDIAGLOG "));
+    if let Ok(log) = std::fs::read_to_string(a_end.dir.join("helper.log")) {
+        eprintln!("DIAGLOG hostA helper.log:\n{}", pick(log).replace('\n', "\nDIAGLOG "));
+    }
     eprintln!("DIAG ===== hostA (restarted) stderr =====\n{}", clean(a2.err()));
     eprintln!("DIAG ===== peerB stderr =====\n{}", clean(b.err()));
     let up = up.expect("dial never worked (see DIAG above)");
