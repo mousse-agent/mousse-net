@@ -5047,6 +5047,133 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Only an explicit `version` falls back: on the member post, a
+    /// refused request (400 `invalid`), `quota` and a lost answer each go
+    /// once, at 1.2; a refused token is renewed and the post sent again at
+    /// 1.2 as for every bearer request, never at 1.1.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_post_never_falls_back_without_an_explicit_version() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.serve_minor(2);
+        let (plus, _rx, dir) =
+            list_client(&standin, "member-no-fallback", Arc::new(ShiftClock::new())).await;
+        let mut sent = standin.request_count(MEMBER);
+        for (code, status) in [("invalid", 400), ("quota", 409)] {
+            standin.fail_next(MEMBER, code, status, None);
+            let e = plus.account_member([1; 16], b"x").await.unwrap_err();
+            assert_eq!(e.word(), code);
+            assert_eq!(
+                standin.request_count(MEMBER),
+                sent + 1,
+                "{code}: one request"
+            );
+            sent += 1;
+        }
+        // The answer is lost on the way (the post was carried out): no
+        // second try at another minor.
+        standin.lose_next_answer(MEMBER);
+        let e = plus.account_member([2; 16], b"y").await.unwrap_err();
+        assert!(matches!(e, Failure::Transport(_)), "{e:?}");
+        assert_eq!(standin.request_count(MEMBER), sent + 1, "lost: one request");
+        sent += 1;
+        // A refused token: renewed, and the post sent again at 1.2.
+        standin.fail_next(MEMBER, "unauthorized", 401, None);
+        let _ = plus.account_member([3; 16], b"z").await;
+        assert_eq!(standin.request_count(MEMBER), sent + 2);
+        assert!(
+            standin.request_minors(MEMBER).iter().all(|m| *m == 2),
+            "never at 1.1: {:?}",
+            standin.request_minors(MEMBER)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A member post refused at 1.2 and taken at 1.1 is applied once, and
+    /// sending it again with the same request id changes nothing.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_post_refused_at_minor_2_is_applied_once_at_minor_1() {
+        use mousse_net_core::account::{
+            AccountId, AccountKind, EndpointId, MemberStatement, SignedMember,
+        };
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, _rx, dir) =
+            list_client(&standin, "member-once", Arc::new(ShiftClock::new())).await;
+        let (account, endpoint) = plus.account_ids().await.unwrap();
+        let identity = SoftwareKey::generate(&mut mousse_net_io::rng::os_rng());
+        let statement = MemberStatement {
+            account: AccountId(account),
+            endpoint: EndpointId(endpoint),
+            plus_key: plus.key().unwrap().public_key(),
+            identity: identity.public_key(),
+            agreement: identity.public_key(),
+            kind: AccountKind::Computer,
+            issued_at: mousse_net_io::SystemClock::new().now(),
+        };
+        let member = SignedMember::sign(statement, &identity).unwrap();
+        plus.account_member([5; 16], member.envelope())
+            .await
+            .unwrap();
+        assert_eq!(standin.request_minors(MEMBER), vec![2, 1]);
+        assert_eq!(
+            standin.account_statements(account),
+            vec![member.envelope().to_vec()]
+        );
+        // The same request again: still one statement.
+        plus.account_member([5; 16], member.envelope())
+            .await
+            .unwrap();
+        assert_eq!(standin.request_minors(MEMBER), vec![2, 1, 1]);
+        assert_eq!(
+            standin.account_statements(account),
+            vec![member.envelope().to_vec()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An upgraded Plus refuses 1.1 for an account above 64 members: in the
+    /// remembered hour that `version` sends the request once more at 1.2 at
+    /// once, which then stays.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_refusal_at_minor_1_asks_minor_2_again_at_once() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, _rx, dir) =
+            list_client(&standin, "list-downgrade", Arc::new(ShiftClock::new())).await;
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1]);
+        standin.serve_minor(2);
+        standin.refuse_minors_below(DEVICES, 2);
+        plus.account_devices(None, 0).await.unwrap();
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 2]);
+        plus.account_devices(None, 0).await.unwrap();
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 2, 2]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Both minors refused: the error after exactly two requests, whether
+    /// the call began at 1.2 or at a remembered 1.1.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn both_minors_refused_answer_version_after_two_requests() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, _rx, dir) =
+            list_client(&standin, "list-both-refused", Arc::new(ShiftClock::new())).await;
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1]);
+        // 1.2 not served, 1.1 refused: from the remembered 1.1.
+        standin.refuse_minors_below(DEVICES, 2);
+        let e = plus.account_devices(None, 0).await.unwrap_err();
+        assert_eq!(e.word(), "version");
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 2]);
+        // And from 1.2 (the remembered refusal was cleared).
+        let e = plus.account_devices(None, 0).await.unwrap_err();
+        assert_eq!(e.word(), "version");
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 2, 2, 1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// An error other than `version` at 1.2 is final: not sent again, and
     /// the next request still asks 1.2.
     #[cfg(feature = "standin")]

@@ -438,6 +438,9 @@ struct State {
     /// The API minor each request on a path was sent at (0: none), in
     /// order, refused ones included.
     minors: HashMap<String, Vec<u64>>,
+    /// Paths that refuse requests below this minor with `version` (an
+    /// upgraded Plus refusing 1.1 for an account above 64 members).
+    refuse_below: HashMap<String, u64>,
     /// When each request came, by path.
     request_times: HashMap<String, Vec<Instant>>,
     /// When each `fail_next` failure went out, by path.
@@ -650,6 +653,7 @@ impl State {
             lose_next_approved: false,
             counts: HashMap::new(),
             minors: HashMap::new(),
+            refuse_below: HashMap::new(),
             request_times: HashMap::new(),
             failed_at: HashMap::new(),
             poll_states: Vec::new(),
@@ -890,6 +894,11 @@ impl State {
             .entry(req.path.clone())
             .or_default()
             .push(minor.unwrap_or(0));
+        if let (Some(m), Some(least)) = (minor, self.refuse_below.get(&req.path)) {
+            if m < *least {
+                return Err(fail("version"));
+            }
+        }
         // Minor 3 is served on the reclaim routes only.
         let dir_reclaim = |m: u64| {
             self.dir_reclaim
@@ -3328,6 +3337,11 @@ impl PlusStandIn {
     /// The state of every link poll answer so far (lost ones included).
     pub fn poll_states(&self) -> Vec<u64> {
         self.s().poll_states.clone()
+    }
+
+    /// Refuse requests on `path` below API minor `minor` with `version`.
+    pub fn refuse_minors_below(&self, path: &str, minor: u64) {
+        self.s().refuse_below.insert(path.to_owned(), minor);
     }
 
     /// The API minor of each request on `path` that reached routing, in
