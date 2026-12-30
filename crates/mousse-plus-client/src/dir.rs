@@ -15,7 +15,6 @@
 use std::time::Duration;
 
 use mousse_net_io::rng::random_bytes;
-use mousse_net_io::Clock;
 
 use crate::client::{Failure, Plus};
 use crate::http::Replay;
