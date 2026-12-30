@@ -400,20 +400,20 @@ async fn dir_reclaim_removal_close_and_expiry_tombstone_but_only_their_own() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dir_reclaim_a_removal_racing_a_reclaim_leaves_one_winner() {
-    // The removal first: the reclaim is refused and nothing revives.
+    // The new endpoint removed first: its bearer is revoked, the reclaim
+    // fails as signed out, and nothing is taken back.
     let standin = PlusStandIn::start();
-    let (plus, dir, old) = reserved_host(&standin, "race-removal").await;
+    let (plus, dir, _) = reserved_host(&standin, "race-removal").await;
     let r = plus.dir_reserve(&SLOT).await.unwrap().expect("reserved");
     let proof = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(&b"late"[..])).await;
-    standin.remove_endpoint(old);
-    let e = reclaim(&plus, b"late", &proof).await.unwrap_err();
-    assert_eq!(e.word(), "not_found");
-    assert!(standin.slot_tombstoned(SLOT));
+    standin.remove_endpoint(plus.endpoint_id().unwrap());
+    assert!(reclaim(&plus, b"late", &proof).await.is_err());
+    assert_eq!(standin.reclaims(), 0);
     assert_eq!(peer_read(&plus).await, None);
     let _ = std::fs::remove_dir_all(dir);
 
     // The reclaim first: the slot belongs to the new endpoint, and removing
-    // the old one changes nothing.
+    // that endpoint tombstones it; removing the old one changes nothing.
     let standin = PlusStandIn::start();
     let (plus, dir, old) = reserved_host(&standin, "race-reclaim").await;
     let r = plus.dir_reserve(&SLOT).await.unwrap().expect("reserved");
@@ -422,23 +422,40 @@ async fn dir_reclaim_a_removal_racing_a_reclaim_leaves_one_winner() {
     standin.remove_endpoint(old);
     assert!(!standin.slot_tombstoned(SLOT));
     assert_eq!(peer_read(&plus).await.as_deref(), Some(&b"first"[..]));
+    standin.remove_endpoint(plus.endpoint_id().unwrap());
+    assert!(standin.slot_tombstoned(SLOT));
+    assert_eq!(peer_read(&plus).await, None);
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn dir_reclaim_a_lost_reclaim_answer_goes_on_as_ordinary_ownership() {
+async fn dir_reclaim_a_lost_reclaim_answer_is_resent_with_the_same_request_id() {
     let standin = PlusStandIn::start();
     let (plus, dir, _) = reserved_host(&standin, "lost").await;
     let r = plus.dir_reserve(&SLOT).await.unwrap().expect("reserved");
     let proof = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(&b"taken"[..])).await;
+    let puts = standin.request_count("/v1/dir/put");
     standin.lose_next_answer("/v1/dir/put");
-    assert!(
-        reclaim(&plus, b"taken", &proof).await.is_err(),
-        "the answer is lost"
-    );
-    // Plus took it: nothing is reserved, and the slot is this endpoint's.
+    // The answer is lost; the same request again gets the first answer.
+    reclaim(&plus, b"taken", &proof).await.unwrap();
+    assert_eq!(standin.request_count("/v1/dir/put"), puts + 2);
     assert_eq!(standin.reclaims(), 1);
+    assert_eq!(peer_read(&plus).await.as_deref(), Some(&b"taken"[..]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dir_reclaim_a_new_request_after_a_reclaim_goes_on_as_ordinary_ownership() {
+    let standin = PlusStandIn::start();
+    let (plus, dir, _) = reserved_host(&standin, "after").await;
+    let r = plus.dir_reserve(&SLOT).await.unwrap().expect("reserved");
+    let proof = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(&b"taken"[..])).await;
+    reclaim(&plus, b"taken", &proof).await.unwrap();
+    // Another request id at version 1 (both answers lost, say): not_found,
+    // and dir/list shows the slot as this endpoint's at version 1.
     assert_eq!(plus.dir_reserve(&SLOT).await.unwrap(), None);
+    let e = write(&plus, 1, b"again at one").await.unwrap_err();
+    assert_eq!(e.word(), "not_found");
     let listed = plus
         .post_bearer("/v1/dir/list", &proto::map(vec![]), Replay::Safe)
         .await
@@ -451,12 +468,30 @@ async fn dir_reclaim_a_lost_reclaim_answer_goes_on_as_ordinary_ownership() {
         .and_then(|s| s.opt_uint(2))
         .expect("listed as its own");
     assert_eq!(version, 1);
-    write(&plus, 2, b"after the lost answer").await.unwrap();
+    write(&plus, 2, b"after the reclaim").await.unwrap();
     assert_eq!(
         peer_read(&plus).await.as_deref(),
-        Some(&b"after the lost answer"[..])
+        Some(&b"after the reclaim"[..])
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dir_reclaim_only_an_endpoint_linked_after_the_reservation_gets_its_nonce() {
+    let standin = PlusStandIn::start();
+    let (plus, dir) = open(&standin, "fresh");
+    link(&standin, &plus).await;
+    write(&plus, 1, b"first link").await.unwrap();
+    // A second endpoint of the account, linked before the sign-out.
+    let (early, early_dir) = open(&standin, "fresh-early");
+    link(&standin, &early).await;
+    plus.unlink().await.unwrap();
+    assert_eq!(standin.reserved_slots(), vec![SLOT]);
+    assert_eq!(early.dir_reserve(&SLOT).await.unwrap(), None);
+    link(&standin, &plus).await;
+    assert!(plus.dir_reserve(&SLOT).await.unwrap().is_some());
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(early_dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]

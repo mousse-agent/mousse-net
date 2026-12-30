@@ -252,6 +252,9 @@ struct Endpoint {
     member: Option<(Vec<u8>, String)>,
     /// The name a computer set with `account/label` (§16).
     label: Option<String>,
+    /// When it linked, in link order (i451 R1c: a reservation's nonce goes
+    /// only to an endpoint linked after it).
+    linked_seq: u64,
 }
 
 /// A stored approval (§16): issued at, envelope, targets.
@@ -285,6 +288,9 @@ struct Slot {
     history: Vec<(u64, Vec<u8>)>,
     /// The reclaim key the owner enrolled with its writes (i451 R1c).
     reclaim: Option<[u8; 65]>,
+    /// Taken back by a reclaim and not written since: another write at
+    /// version 1 (a new request id) answers `not_found`.
+    reclaimed: bool,
 }
 
 /// A host pairing slot kept for its account after the owner signed itself
@@ -297,12 +303,23 @@ struct Reserved {
     /// The endpoint that signed out.
     from: [u8; 16],
     key: [u8; 65],
+    /// Unix milliseconds.
     until: u64,
     nonce: Vec<u8>,
+    /// The link count when it was reserved: only endpoints linked later
+    /// get its nonce.
+    seq: u64,
 }
 
-/// How long a self unlink keeps an enrolled slot reserved.
-const RESERVED_SECS: u64 = 30 * 86_400;
+/// How long a self unlink keeps an enrolled slot reserved (ms).
+const RESERVED_MS: u64 = 30 * 86_400_000;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
 
 struct Message {
     id: [u8; 16],
@@ -400,6 +417,8 @@ struct State {
     dir_reclaim: bool,
     /// Successful reclaims, for tests.
     reclaims: usize,
+    /// Links made so far (each endpoint's `linked_seq`).
+    link_seq: u64,
     inboxes: HashMap<[u8; 32], Inbox>,
     message_states: HashMap<[u8; 16], MessageState>,
     /// Mousse ID profiles by account.
@@ -552,14 +571,22 @@ impl State {
     /// Make endpoint `ep` of a link that declared `kind`, unless it exists
     /// (a Plus key already linked keeps its endpoint).
     fn link_endpoint(&mut self, ep: [u8; 16], key: [u8; 65], kind: Option<u64>) {
-        self.endpoints.entry(ep).or_insert(Endpoint {
-            key,
-            linked: true,
-            kind,
-            account: STANDIN_ACCOUNT,
-            member: None,
-            label: None,
-        });
+        if self.endpoints.contains_key(&ep) {
+            return;
+        }
+        self.link_seq += 1;
+        self.endpoints.insert(
+            ep,
+            Endpoint {
+                key,
+                linked: true,
+                kind,
+                account: STANDIN_ACCOUNT,
+                member: None,
+                label: None,
+                linked_seq: self.link_seq,
+            },
+        );
     }
 
     fn new(origin: String) -> Self {
@@ -608,6 +635,7 @@ impl State {
             reserved: HashMap::new(),
             dir_reclaim: true,
             reclaims: 0,
+            link_seq: 0,
             inboxes: HashMap::new(),
             message_states: HashMap::new(),
             fail_next: HashMap::new(),
@@ -727,8 +755,9 @@ impl State {
                             account,
                             from: ep,
                             key,
-                            until: now() + RESERVED_SECS,
+                            until: now_ms() + RESERVED_MS,
                             nonce: random_bytes::<16>().to_vec(),
+                            seq: self.link_seq,
                         },
                     );
                 }
@@ -755,7 +784,7 @@ impl State {
     /// The reservation of `slot`, once an expired one is tombstoned.
     fn live_reservation(&mut self, slot: &[u8; 32]) -> Option<Reserved> {
         let r = self.reserved.get(slot)?.clone();
-        if now() >= r.until {
+        if now_ms() >= r.until {
             self.reserved.remove(slot);
             self.deleted_slots.insert(*slot);
             return None;
@@ -845,8 +874,15 @@ impl State {
             Some(("1", minor)) => minor.parse::<u64>().ok(),
             _ => None,
         };
-        let dir_reclaim =
-            |m: u64| self.dir_reclaim && m == DIR_RECLAIM_MINOR && req.path.starts_with("/v1/dir/");
+        // Minor 3 is served on the reclaim routes only.
+        let dir_reclaim = |m: u64| {
+            self.dir_reclaim
+                && m == DIR_RECLAIM_MINOR
+                && matches!(
+                    req.path.as_str(),
+                    "/v1/dir/put" | "/v1/dir/delete" | "/v1/dir/reserve"
+                )
+        };
         let Some(minor) = minor.filter(|m| *m <= self.serve_minor || dir_reclaim(*m)) else {
             return Err(fail("version"));
         };
@@ -1814,9 +1850,10 @@ impl State {
                 let (true, Some(proof)) = (r.account == account, proof.as_deref()) else {
                     return Err(fail("not_found"));
                 };
-                if version != 1 {
-                    return Err(fail("conflict"));
-                }
+                // A reclaim is at version 1 and enrolls the key again.
+                let Some(enroll) = enroll.filter(|_| version == 1) else {
+                    return Err(fail("invalid"));
+                };
                 let key = PublicKey::from_sec1(&r.key).map_err(|_| fail("internal"))?;
                 let expected = Expected {
                     slot: &slot_id,
@@ -1836,7 +1873,8 @@ impl State {
                         version: 1,
                         ciphertext,
                         history: Vec::new(),
-                        reclaim: Some(enroll.unwrap_or(r.key)),
+                        reclaim: Some(enroll),
+                        reclaimed: true,
                     },
                 );
                 return Ok(map(vec![]));
@@ -1846,6 +1884,11 @@ impl State {
             }
             match s.slots.get_mut(&slot_id) {
                 Some(slot) if slot.owner != ep => return Err(fail("not_found")),
+                // A second write at version 1 after a reclaim (its answer
+                // lost, a new request id): as Plus answers it.
+                Some(slot) if slot.reclaimed && version == 1 => {
+                    return Err(fail("not_found"));
+                }
                 Some(slot) => {
                     if version != slot.version + 1 {
                         return Err(fail("conflict"));
@@ -1853,6 +1896,7 @@ impl State {
                     let old = std::mem::replace(&mut slot.ciphertext, ciphertext);
                     slot.history.push((slot.version, old));
                     slot.version = version;
+                    slot.reclaimed = false;
                     if enroll.is_some() {
                         slot.reclaim = enroll;
                     }
@@ -1873,6 +1917,7 @@ impl State {
                             ciphertext,
                             history: Vec::new(),
                             reclaim: enroll,
+                            reclaimed: false,
                         },
                     );
                 }
@@ -1882,14 +1927,16 @@ impl State {
     }
 
     /// `dir/reserve` (minor 3): the nonce of a slot reserved for the
-    /// caller's account, `not_found` for anything else.
+    /// caller's account, to an endpoint linked after the reservation (not
+    /// the one that signed out); `not_found` for anything else.
     fn dir_reserve(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
         let mut f = Fields::decode(body)?;
         let slot_id: [u8; 32] = f.fixed(1)?;
         f.finish()?;
         let account = self.endpoints[&ep].account;
+        let linked_seq = self.endpoints[&ep].linked_seq;
         match self.live_reservation(&slot_id) {
-            Some(r) if r.account == account => {
+            Some(r) if r.account == account && r.from != ep && linked_seq > r.seq => {
                 Ok(map(vec![(1, bytes(&r.nonce)), (2, Value::Uint(r.until))]))
             }
             _ => Err(fail("not_found")),
@@ -3377,6 +3424,7 @@ impl PlusStandIn {
             ciphertext: Vec::new(),
             history: Vec::new(),
             reclaim: None,
+            reclaimed: false,
         });
         entry.version = version;
         entry.ciphertext = ciphertext;

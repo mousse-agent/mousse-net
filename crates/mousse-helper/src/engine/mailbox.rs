@@ -417,11 +417,37 @@ impl HostMail {
                         .await?;
                 }
                 Err(Failure::Plus(e)) if take_back && e.code == "not_found" => {
-                    // Not reserved for this account and not writable: the
-                    // old link's slot is gone for good. Tried again only
-                    // with another manifest.
-                    applog::line("mail: a pairing's slot from the last link is gone at Plus");
-                    version = 0;
+                    // A reclaim Plus took whose answers were lost (a new
+                    // request at version 1 gets not_found): the slot is
+                    // listed as this endpoint's, so ordinary ownership goes
+                    // on. Otherwise the old link's slot is gone for good,
+                    // tried again only with another manifest.
+                    let listed = plus
+                        .post_bearer("/v1/dir/list", &map(vec![]), Replay::Safe)
+                        .await?;
+                    let current = listed
+                        .maps(1)?
+                        .into_iter()
+                        .find(|s| s.fixed::<32>(1).ok() == Some(slot))
+                        .and_then(|s| s.opt_uint(2));
+                    match current {
+                        Some(current) => {
+                            version = current + 1;
+                            plus.dir_put(
+                                &slot,
+                                version,
+                                &sealed,
+                                reclaimable(public.as_ref(), None),
+                            )
+                            .await?;
+                        }
+                        None => {
+                            applog::line(
+                                "mail: a pairing's slot from the last link is gone at Plus",
+                            );
+                            version = 0;
+                        }
+                    }
                 }
                 Err(e) => return Err(e),
             }
