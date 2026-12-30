@@ -515,6 +515,10 @@ pub struct Plus {
     handoff: Mutex<Option<(String, HandoffCodes)>>,
     /// A handoff code arrived: the poll goes now rather than after its wait.
     wake: tokio::sync::Notify,
+    /// The link generation (plus one; 0: none) whose Plus refused the list
+    /// routes at [`crate::account::ACCOUNT_LIST_MINOR`]: they go at 1.1
+    /// for that link. A new link asks 1.2 again.
+    pub(crate) list_minor_refused: std::sync::atomic::AtomicU64,
 }
 
 fn platform() -> String {
@@ -627,6 +631,7 @@ impl Plus {
             returning: Mutex::new(None),
             handoff: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
+            list_minor_refused: std::sync::atomic::AtomicU64::new(0),
         });
         plus.link
             .send_modify(|link| link.state = LinkState::from_file(&plus.load()));
@@ -4805,5 +4810,115 @@ mod tests {
     fn the_platform_names_os_and_architecture() {
         let p = platform();
         assert!(!p.is_empty() && p.len() <= 64 && p.contains(' '));
+    }
+    /// A client of `standin` with a link approved.
+    #[cfg(feature = "standin")]
+    async fn linked_client(
+        standin: &crate::standin::PlusStandIn,
+        tag: &str,
+    ) -> (Arc<Plus>, mpsc::UnboundedReceiver<Json>, PathBuf) {
+        let (plus, rx, dir) = standin_client(standin, tag);
+        relink(standin, &plus).await;
+        (plus, rx, dir)
+    }
+
+    /// Start a link and approve it at `standin`; returns once linked.
+    #[cfg(feature = "standin")]
+    async fn relink(standin: &crate::standin::PlusStandIn, plus: &Arc<Plus>) {
+        let link = plus.link_start().await.unwrap();
+        standin
+            .approve(link.browser_url.as_deref().unwrap_or(&link.user_code))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while plus.link_generation().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("linked in time");
+    }
+
+    #[cfg(feature = "standin")]
+    const DEVICES: &str = "/v1/account/devices";
+    #[cfg(feature = "standin")]
+    const MEMBER: &str = "/v1/account/member";
+
+    /// A Plus that serves 1.2: one request each, at 1.2, and an error
+    /// other than `version` is the answer.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_routes_go_once_at_minor_2_to_a_plus_that_serves_it() {
+        let standin = crate::standin::PlusStandIn::start();
+        standin.serve_minor(2);
+        let (plus, _rx, dir) = linked_client(&standin, "list-minor-2").await;
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2]);
+        let e = plus.account_member([1; 16], b"x").await.unwrap_err();
+        assert_eq!(e.word(), "invalid");
+        assert_eq!(standin.request_minors(MEMBER), vec![2]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A Plus that serves 1.1 only: the first list request is refused at
+    /// 1.2 and sent once more at 1.1; every later one on this link goes at
+    /// 1.1 straight away, member posts included; a new link asks 1.2 again.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_plus_gets_the_list_routes_at_minor_1_after_one_refusal() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, _rx, dir) = linked_client(&standin, "list-minor-1").await;
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1]);
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(
+            standin.request_minors(DEVICES),
+            vec![2, 1, 1],
+            "no refusal again"
+        );
+        let e = plus.account_member([1; 16], b"x").await.unwrap_err();
+        assert_eq!(e.word(), "invalid");
+        assert_eq!(standin.request_minors(MEMBER), vec![1]);
+        // A new link: Plus may have been upgraded meanwhile.
+        plus.unlink().await.unwrap();
+        relink(&standin, &plus).await;
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 2, 1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The member post alone on an older Plus: one refusal, one more try.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_post_to_an_older_plus_falls_back_once() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, _rx, dir) = linked_client(&standin, "member-minor-1").await;
+        let e = plus.account_member([1; 16], b"x").await.unwrap_err();
+        assert_eq!(e.word(), "invalid", "the 1.1 answer");
+        assert_eq!(standin.request_minors(MEMBER), vec![2, 1]);
+        let _ = plus.account_member([2; 16], b"y").await.unwrap_err();
+        assert_eq!(standin.request_minors(MEMBER), vec![2, 1, 1]);
+        assert_eq!(standin.request_count(MEMBER), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An error other than `version` at 1.2 is final: not sent again, and
+    /// the next request still asks 1.2.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn other_errors_on_the_list_routes_are_not_retried() {
+        let standin = crate::standin::PlusStandIn::start();
+        let (plus, _rx, dir) = linked_client(&standin, "list-other-error").await;
+        standin.fail_next(DEVICES, "forbidden", 403, None);
+        let e = plus.account_devices(None, 0).await.unwrap_err();
+        assert_eq!(e.word(), "forbidden");
+        assert_eq!(standin.request_count(DEVICES), 1, "sent once");
+        standin.fail_next(MEMBER, "forbidden", 403, None);
+        let e = plus.account_member([1; 16], b"x").await.unwrap_err();
+        assert_eq!(e.word(), "forbidden");
+        assert_eq!(standin.request_count(MEMBER), 1, "sent once");
+        // Nothing learned from them: the next request asks 1.2 first.
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
