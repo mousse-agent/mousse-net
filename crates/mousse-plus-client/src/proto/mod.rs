@@ -610,6 +610,70 @@ pub fn lease_request(
     ])
 }
 
+/// `POST /v1/dir/put`: `{1: request id, 2: slot id, 3: version, 4: sealed
+/// value}`, and for a host pairing slot at API minor 3 (i451 R1c) `5:
+/// reclaim public key` (SEC1, 65 bytes) and, to take a reserved slot back,
+/// `6: reclaim proof`. Without them it is the request every build sends.
+pub fn dir_put_request(
+    request_id: &[u8; 16],
+    slot: &[u8; 32],
+    version: u64,
+    sealed: &[u8],
+    reclaim_key: Option<&[u8; 65]>,
+    proof: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut fields = vec![
+        (1, bytes(request_id)),
+        (2, bytes(slot)),
+        (3, Value::Uint(version)),
+        (4, bytes(sealed)),
+    ];
+    if let Some(key) = reclaim_key {
+        fields.push((5, bytes(key)));
+    }
+    if let Some(proof) = proof {
+        fields.push((6, bytes(proof)));
+    }
+    map(fields)
+}
+
+/// `POST /v1/dir/delete`: `{1: slot id}`, and at API minor 3 `2: reclaim
+/// proof` to delete a reserved slot for good.
+pub fn dir_delete_request(slot: &[u8; 32], proof: Option<&[u8]>) -> Vec<u8> {
+    let mut fields = vec![(1, bytes(slot))];
+    if let Some(proof) = proof {
+        fields.push((2, bytes(proof)));
+    }
+    map(fields)
+}
+
+/// `POST /v1/dir/reserve` (API minor 3): `{1: slot id}`.
+pub fn dir_reserve_request(slot: &[u8; 32]) -> Vec<u8> {
+    map(vec![(1, bytes(slot))])
+}
+
+/// A reserved slot's one-time nonce, from `dir/reserve`'s answer `{1:
+/// nonce, 2: reserved until}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    pub nonce: Vec<u8>,
+    pub reserved_until: u64,
+}
+
+impl Reservation {
+    /// Read `dir/reserve`'s answer.
+    pub fn from_answer(answer: &Answer) -> Result<Self, BadAnswer> {
+        let nonce = answer.bytes(1)?;
+        if nonce.is_empty() || nonce.len() > mousse_net_core::dir_reclaim::NONCE_MAX {
+            return Err(BadAnswer("reservation nonce length".into()));
+        }
+        Ok(Self {
+            nonce,
+            reserved_until: answer.uint(2)?,
+        })
+    }
+}
+
 /// `POST /v1/account/member` (API 1.1): `{1: request id, 2: member
 /// statement envelope}`.
 pub fn member_request(request_id: &[u8; 16], statement: &[u8]) -> Vec<u8> {

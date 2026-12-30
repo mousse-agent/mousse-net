@@ -632,3 +632,61 @@ fn the_devices_request_is_unchanged_and_only_the_fresh_one_carries_a_challenge()
     assert_eq!(only.bytes(DEVICES_FRESH_KEY).unwrap(), vec![9; 32]);
     only.finish().unwrap();
 }
+
+#[test]
+fn dir_reclaim_a_plain_slot_write_is_unchanged_and_the_new_keys_are_extra() {
+    let id = [0x77; 16];
+    let slot = [0x51; 32];
+    // What the helper has always sent for a slot write.
+    let legacy = map(vec![
+        (1, bytes(&id)),
+        (2, bytes(&slot)),
+        (3, Value::Uint(4)),
+        (4, bytes(b"sealed")),
+    ]);
+    assert_eq!(
+        dir_put_request(&id, &slot, 4, b"sealed", None, None),
+        legacy
+    );
+    let key = [0x04; 65];
+    let mut f = Fields::decode(&dir_put_request(
+        &id,
+        &slot,
+        1,
+        b"sealed",
+        Some(&key),
+        Some(b"proof"),
+    ))
+    .unwrap();
+    assert_eq!(f.fixed::<16>(1).unwrap(), id);
+    assert_eq!(f.fixed::<32>(2).unwrap(), slot);
+    assert_eq!(f.uint(3).unwrap(), 1);
+    assert_eq!(f.bytes(4).unwrap(), b"sealed");
+    assert_eq!(f.bytes(5).unwrap(), key.to_vec());
+    assert_eq!(f.bytes(6).unwrap(), b"proof");
+    f.finish().unwrap();
+    assert_eq!(
+        dir_delete_request(&slot, None),
+        map(vec![(1, bytes(&slot))])
+    );
+    assert_eq!(
+        dir_delete_request(&slot, Some(b"proof")),
+        map(vec![(1, bytes(&slot)), (2, bytes(b"proof"))])
+    );
+    assert_eq!(dir_reserve_request(&slot), map(vec![(1, bytes(&slot))]));
+}
+
+#[test]
+fn dir_reclaim_a_reservation_answer_is_read_and_a_bad_nonce_refused() {
+    let answer =
+        |nonce: &[u8]| Answer::decode(&map(vec![(1, bytes(nonce)), (2, Value::Uint(99))])).unwrap();
+    assert_eq!(
+        Reservation::from_answer(&answer(&[7; 16])).unwrap(),
+        Reservation {
+            nonce: vec![7; 16],
+            reserved_until: 99
+        }
+    );
+    assert!(Reservation::from_answer(&answer(&[])).is_err());
+    assert!(Reservation::from_answer(&answer(&[7; 65])).is_err());
+}

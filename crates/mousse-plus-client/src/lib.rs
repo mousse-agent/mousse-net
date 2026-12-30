@@ -10,6 +10,7 @@ pub mod account;
 #[cfg(feature = "account-access")]
 pub mod account_client;
 pub mod client;
+pub mod dir;
 pub mod events;
 pub mod http;
 pub mod link_return;
