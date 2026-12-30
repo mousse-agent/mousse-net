@@ -607,3 +607,201 @@ async fn removal_the_other_profile_on_a_shared_computer_is_untouched() {
     assert!(other.grants().iter().any(|g| g.identity == w.phone));
     let _ = std::fs::remove_dir_all(&other_dir);
 }
+
+// ----- i451 R1c: both reclaim answers lost ------------------------------
+
+/// One host pairing with the relay seed's reclaim key.
+struct ReclaimPairs {
+    host: Vec<(GrantId, IdentityPublicKey, PairSecret)>,
+    manifest: Vec<u8>,
+    seed: [u8; 32],
+}
+
+impl PairSource for ReclaimPairs {
+    fn host_pairings(&self) -> Vec<(GrantId, IdentityPublicKey, PairSecret)> {
+        self.host.clone()
+    }
+    fn caller_secret(&self, _: &IdentityPublicKey) -> Option<PairSecret> {
+        None
+    }
+    fn manifest(&self) -> Option<Vec<u8>> {
+        Some(self.manifest.clone())
+    }
+    fn reclaim_key(&self, slot: &[u8; 32]) -> Option<SoftwareKey> {
+        mousse_net_core::dir_reclaim::reclaim_key(&self.seed, slot).ok()
+    }
+}
+
+struct Reclaiming {
+    standin: PlusStandIn,
+    dir: PathBuf,
+    plus: Arc<Plus>,
+    pairs: ReclaimPairs,
+    mail: HostMail,
+    secret: PairSecret,
+    slot: [u8; 32],
+}
+
+impl Drop for Reclaiming {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Reclaiming {
+    fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.standin.request_count("/v1/dir/reserve"),
+            self.standin.request_count("/v1/dir/put"),
+            self.standin.request_count("/v1/dir/list"),
+        )
+    }
+
+    /// The slot as the stand-in holds it: owner, version, and the manifest
+    /// it carries.
+    fn row(&self) -> Option<([u8; 16], u64, Vec<u8>)> {
+        let (owner, version, sealed) = self.standin.slot_row(self.slot)?;
+        let plain = pairmail::open(&self.secret.slot_key(), &sealed).unwrap();
+        let (manifest, _) = pairmail::split_slot(&plain).unwrap();
+        Some((owner, version, manifest.to_vec()))
+    }
+}
+
+/// A host whose pairing slot is written (enrolled), then signed out (the
+/// slot reserved) and linked again as a new endpoint, with both answers
+/// to its reclaim lost: Plus took the slot back, the host does not know.
+async fn both_answers_lost(tag: &str) -> Reclaiming {
+    let standin = PlusStandIn::start();
+    let dir = temp_dir(tag);
+    let (plus, _rx) = linked(&standin, &dir).await;
+    let host_key = SoftwareKey::generate(&mut os_rng());
+    let secret = PairSecret::from_bytes([0x33; 32]);
+    let slot = secret.slot_id();
+    let pairs = ReclaimPairs {
+        host: vec![(GrantId(5), phone_secret_identity(), secret.clone())],
+        manifest: manifest(&host_key, &host_key.public_key(), 1),
+        seed: [0x5e; 32],
+    };
+    let mail = HostMail::in_dir(&dir);
+    mail.sync(&plus, &pairs).await.unwrap();
+    assert_eq!(standin.enrolled_slots(), vec![slot]);
+    plus.unlink().await.unwrap();
+    assert_eq!(standin.reserved_slots(), vec![slot]);
+    let link = plus.link_start().await.unwrap();
+    standin
+        .approve(&crate::plus::tests::approval(&link))
+        .unwrap();
+    for _ in 0..400 {
+        if plus.is_linked() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(plus.is_linked());
+    let w = Reclaiming {
+        standin,
+        dir,
+        plus,
+        pairs,
+        mail,
+        secret,
+        slot,
+    };
+    // The reclaim and its same-request-id resend are carried out by Plus
+    // (once: the resend gets the first answer), and both answers lost.
+    w.standin.lose_next_answers("/v1/dir/put", 2);
+    let (reserves, puts, lists) = w.counts();
+    assert!(w.mail.sync(&w.plus, &w.pairs).await.is_err());
+    assert_eq!(
+        w.counts(),
+        (reserves + 1, puts + 2, lists),
+        "one nonce, the reclaim and one resend, no list"
+    );
+    // Exactly one live row: this endpoint's, at version 1, with the
+    // reclaimed manifest; the reservation and its nonce are used up.
+    let ep = w.plus.endpoint_id().unwrap();
+    assert_eq!(w.row(), Some((ep, 1, w.pairs.manifest.clone())));
+    assert_eq!(w.standin.reclaims(), 1);
+    assert!(w.standin.reserved_slots().is_empty());
+    w
+}
+
+fn phone_secret_identity() -> IdentityPublicKey {
+    SoftwareKey::from_secret_bytes(&[0x44; 32])
+        .unwrap()
+        .public_key()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dir_reclaim_both_lost_answers_recover_once_through_dir_list() {
+    let w = both_answers_lost("reclaim-lost").await;
+    let (reserves, puts, lists) = w.counts();
+    // The next trigger: no reservation any more, the version-1 write is
+    // not_found, dir/list shows the slot as this endpoint's: version 2.
+    w.mail.sync(&w.plus, &w.pairs).await.unwrap();
+    assert_eq!(w.counts(), (reserves + 1, puts + 2, lists + 1));
+    let ep = w.plus.endpoint_id().unwrap();
+    assert_eq!(w.row(), Some((ep, 2, w.pairs.manifest.clone())));
+    assert_eq!(w.standin.reclaims(), 1, "no second reclaim");
+    // Settled: the next trigger sends nothing to the directory.
+    let settled = w.counts();
+    w.mail.sync(&w.plus, &w.pairs).await.unwrap();
+    assert_eq!(w.counts(), settled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dir_reclaim_an_endpoint_removed_before_recovery_writes_nothing() {
+    let w = both_answers_lost("reclaim-removed").await;
+    let (reserves, puts, lists) = w.counts();
+    w.standin.remove_endpoint(w.plus.endpoint_id().unwrap());
+    // The one look for a reservation is refused (unauthorized), its token
+    // renewal answers unlinked: signed out, with no write and no list.
+    assert!(w.mail.sync(&w.plus, &w.pairs).await.is_err());
+    assert!(!w.plus.is_linked(), "signed out");
+    assert_eq!(
+        w.counts(),
+        (reserves + 1, puts, lists),
+        "no take-back, no write"
+    );
+    assert!(w.standin.slot_tombstoned(w.slot));
+    assert_eq!(w.row(), None);
+    assert_eq!(w.standin.reclaims(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dir_reclaim_an_account_closed_before_recovery_writes_nothing() {
+    let w = both_answers_lost("reclaim-closed").await;
+    let (account, _) = w.plus.account_ids().await.unwrap();
+    let (reserves, puts, lists) = w.counts();
+    w.standin.delete_account(account);
+    // The one look for a reservation is refused (unauthorized), its token
+    // renewal answers unlinked: signed out, with no write and no list.
+    assert!(w.mail.sync(&w.plus, &w.pairs).await.is_err());
+    assert!(!w.plus.is_linked(), "signed out");
+    assert_eq!(
+        w.counts(),
+        (reserves + 1, puts, lists),
+        "no take-back, no write"
+    );
+    assert!(w.standin.slot_tombstoned(w.slot));
+    assert_eq!(w.row(), None);
+    assert_eq!(w.standin.reclaims(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dir_reclaim_a_slot_deleted_before_recovery_is_left_alone() {
+    let w = both_answers_lost("reclaim-deleted").await;
+    // Deleted for good by its owner on another path meanwhile.
+    w.plus.dir_delete(&w.slot, None).await.unwrap();
+    assert!(w.standin.slot_tombstoned(w.slot));
+    let (reserves, puts, lists) = w.counts();
+    // One look for a reservation, the version-1 write refused, dir/list
+    // does not list it: no write, and the slot is not tried again.
+    w.mail.sync(&w.plus, &w.pairs).await.unwrap();
+    assert_eq!(w.counts(), (reserves + 1, puts + 1, lists + 1));
+    assert_eq!(w.row(), None);
+    assert!(w.standin.slot_tombstoned(w.slot));
+    let settled = w.counts();
+    w.mail.sync(&w.plus, &w.pairs).await.unwrap();
+    assert_eq!(w.counts(), settled, "not tried again");
+}
