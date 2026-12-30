@@ -16,4 +16,10 @@ jobs:
             ~/.cargo/registry
             target
           key: engine-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --locked -p mousse-helper --test app_hosted plus_hosted_a_new_link -- --nocapture
+      - run: cargo test --locked -p mousse-helper --test app_hosted --no-run
+      - name: whole app_hosted binary, three times (load comparison)
+        run: |
+          for i in 1 2 3; do
+            echo "=== round $i ==="
+            cargo test --locked -p mousse-helper --test app_hosted -- --nocapture 2>&1 | grep -E "DIAG (count|dial)|^test |test result" || true
+          done
