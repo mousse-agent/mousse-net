@@ -2661,6 +2661,19 @@ impl PlusStandIn {
         self.s().deleted_slots.contains(&slot)
     }
 
+    /// The live slots that carry an enrolled reclaim key.
+    pub fn enrolled_slots(&self) -> Vec<[u8; 32]> {
+        let mut ids: Vec<[u8; 32]> = self
+            .s()
+            .slots
+            .iter()
+            .filter(|(_, x)| x.reclaim.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// The reclaim key enrolled on a live slot.
     pub fn slot_reclaim_key(&self, slot: [u8; 32]) -> Option<[u8; 65]> {
         self.s().slots.get(&slot).and_then(|x| x.reclaim)
