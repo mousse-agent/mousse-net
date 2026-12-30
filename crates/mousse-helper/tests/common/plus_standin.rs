@@ -21,6 +21,7 @@ use mousse_net_core::account::{
     MemberStatement, Order, SignedMember,
 };
 use mousse_net_core::cbor::{decode, encode, FieldError, Fields, Value};
+use mousse_net_core::dir_reclaim::{Expected, Reclaim, ReclaimOp};
 use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey};
 use mousse_net_core::time::UnixTime;
 use mousse_net_io::rng::{os_rng, random_bytes};
@@ -142,6 +143,31 @@ struct Fail {
     retry_header: Option<u64>,
 }
 
+/// The API minor at which the directory takes reclaim (i451 R1c).
+const DIR_RECLAIM_MINOR: u64 = 3;
+
+/// An optional reclaim public key field (SEC1, 65 bytes).
+fn reclaim_key_field(v: Option<Value>) -> Result<Option<[u8; 65]>, Fail> {
+    match v {
+        None => Ok(None),
+        Some(Value::Bytes(b)) => b
+            .as_slice()
+            .try_into()
+            .map(Some)
+            .map_err(|_| fail("invalid")),
+        Some(_) => Err(fail("invalid")),
+    }
+}
+
+/// An optional byte string field.
+fn bytes_field(v: Option<Value>) -> Result<Option<Vec<u8>>, Fail> {
+    match v {
+        None => Ok(None),
+        Some(Value::Bytes(b)) => Ok(Some(b)),
+        Some(_) => Err(fail("invalid")),
+    }
+}
+
 fn fail(code: &str) -> Fail {
     let status = match code {
         "invalid" | "version" | "clock_skew" | "wrong_audience" => 400,
@@ -257,7 +283,26 @@ struct Slot {
     ciphertext: Vec<u8>,
     /// Earlier (version, ciphertext) pairs, for a restore that loses a write.
     history: Vec<(u64, Vec<u8>)>,
+    /// The reclaim key the owner enrolled with its writes (i451 R1c).
+    reclaim: Option<[u8; 65]>,
 }
+
+/// A host pairing slot kept for its account after the owner signed itself
+/// out (i451 R1c): taken back by a same-account endpoint with a proof
+/// signed by the enrolled key, deleted for good with one, tombstoned by an
+/// owner removal, an account close or its expiry.
+#[derive(Clone)]
+struct Reserved {
+    account: [u8; 16],
+    /// The endpoint that signed out.
+    from: [u8; 16],
+    key: [u8; 65],
+    until: u64,
+    nonce: Vec<u8>,
+}
+
+/// How long a self unlink keeps an enrolled slot reserved.
+const RESERVED_SECS: u64 = 30 * 86_400;
 
 struct Message {
     id: [u8; 16],
@@ -348,6 +393,13 @@ struct State {
     rate_groups: HashMap<[u8; 32], [u8; 16]>,
     slots: HashMap<[u8; 32], Slot>,
     deleted_slots: HashSet<[u8; 32]>,
+    /// Reserved host pairing slots, by slot id (i451 R1c).
+    reserved: HashMap<[u8; 32], Reserved>,
+    /// Whether the directory takes reclaim at API minor 3 (on unless a test
+    /// plays an older Plus), whatever `serve_minor` says for the rest.
+    dir_reclaim: bool,
+    /// Successful reclaims, for tests.
+    reclaims: usize,
     inboxes: HashMap<[u8; 32], Inbox>,
     message_states: HashMap<[u8; 16], MessageState>,
     /// Mousse ID profiles by account.
@@ -553,6 +605,9 @@ impl State {
             rate_groups: HashMap::new(),
             slots: HashMap::new(),
             deleted_slots: HashSet::new(),
+            reserved: HashMap::new(),
+            dir_reclaim: true,
+            reclaims: 0,
             inboxes: HashMap::new(),
             message_states: HashMap::new(),
             fail_next: HashMap::new(),
@@ -635,9 +690,11 @@ impl State {
         *self.account_seq.entry(account).or_insert(0) += 1;
     }
 
-    /// Unlink `ep` (by itself or from the website): tokens, slots and inbox
-    /// go, and its account's list changes.
-    fn unlink_now(&mut self, ep: [u8; 16]) {
+    /// Unlink `ep`: tokens, slots and inbox go, and its account's list
+    /// changes. Only an endpoint that signs itself out (`reserve`) keeps
+    /// its slots that carry a reclaim key, reserved for its account; any
+    /// other unlink tombstones them, and its earlier reservations too.
+    fn unlink_now(&mut self, ep: [u8; 16], reserve: bool) {
         let mut account = None;
         if let Some(e) = self.endpoints.get_mut(&ep) {
             if e.linked {
@@ -659,11 +716,51 @@ impl State {
             .filter(|(_, slot)| slot.owner == ep)
             .map(|(id, _)| *id)
             .collect();
+        let account = self.endpoints.get(&ep).map(|e| e.account);
         for id in owned {
-            self.slots.remove(&id);
-            self.deleted_slots.insert(id);
+            let slot = self.slots.remove(&id).expect("owned");
+            match (reserve, slot.reclaim, account) {
+                (true, Some(key), Some(account)) => {
+                    self.reserved.insert(
+                        id,
+                        Reserved {
+                            account,
+                            from: ep,
+                            key,
+                            until: now() + RESERVED_SECS,
+                            nonce: random_bytes::<16>().to_vec(),
+                        },
+                    );
+                }
+                _ => {
+                    self.deleted_slots.insert(id);
+                }
+            }
+        }
+        if !reserve {
+            let gone: Vec<[u8; 32]> = self
+                .reserved
+                .iter()
+                .filter(|(_, r)| r.from == ep)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in gone {
+                self.reserved.remove(&id);
+                self.deleted_slots.insert(id);
+            }
         }
         self.inboxes.retain(|_, inbox| inbox.owner != ep);
+    }
+
+    /// The reservation of `slot`, once an expired one is tombstoned.
+    fn live_reservation(&mut self, slot: &[u8; 32]) -> Option<Reserved> {
+        let r = self.reserved.get(slot)?.clone();
+        if now() >= r.until {
+            self.reserved.remove(slot);
+            self.deleted_slots.insert(*slot);
+            return None;
+        }
+        Some(r)
     }
 
     /// One request → its answer, and whether the answer is to be lost.
@@ -748,7 +845,9 @@ impl State {
             Some(("1", minor)) => minor.parse::<u64>().ok(),
             _ => None,
         };
-        let Some(minor) = minor.filter(|m| *m <= self.serve_minor) else {
+        let dir_reclaim =
+            |m: u64| self.dir_reclaim && m == DIR_RECLAIM_MINOR && req.path.starts_with("/v1/dir/");
+        let Some(minor) = minor.filter(|m| *m <= self.serve_minor || dir_reclaim(*m)) else {
             return Err(fail("version"));
         };
         let body_max = if req.path == AVATAR_PATH {
@@ -820,8 +919,9 @@ impl State {
                     "/v1/endpoint/unlink" => self.unlink(ep, body),
                     "/v1/relay-admission" => self.relay_admission(ep, body),
                     "/v1/lease" => self.lease(ep, body),
-                    "/v1/dir/put" => self.dir_put(ep, body),
-                    "/v1/dir/delete" => self.dir_delete(ep, body),
+                    "/v1/dir/put" => self.dir_put(ep, body, minor),
+                    "/v1/dir/delete" => self.dir_delete(ep, body, minor),
+                    "/v1/dir/reserve" if minor >= DIR_RECLAIM_MINOR => self.dir_reserve(ep, body),
                     "/v1/dir/list" => self.dir_list(ep, body),
                     "/v1/inbox/put" => self.inbox_put(ep, body),
                     "/v1/inbox/fetch" => self.inbox_fetch(ep, body),
@@ -1397,7 +1497,7 @@ impl State {
         if self.endpoints.get(&target).map(|e| e.account) != Some(account) {
             return Err(fail("not_found"));
         }
-        self.unlink_now(target);
+        self.unlink_now(target, false);
         Ok(map(vec![]))
     }
 
@@ -1501,7 +1601,7 @@ impl State {
         let id: [u8; 16] = f.fixed(1)?;
         f.finish()?;
         self.once(&ep, "/v1/endpoint/unlink", id, body, |s| {
-            s.unlink_now(ep);
+            s.unlink_now(ep, true);
             Ok(map(vec![]))
         })
     }
@@ -1687,18 +1787,61 @@ impl State {
 
     // --- A.5 directory ------------------------------------------------------
 
-    fn dir_put(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
+    fn dir_put(&mut self, ep: [u8; 16], body: &[u8], minor: u64) -> Answer {
         let mut f = Fields::decode(body)?;
         let id: [u8; 16] = f.fixed(1)?;
         let slot_id: [u8; 32] = f.fixed(2)?;
         let version = f.uint(3)?;
         let ciphertext = f.bytes(4)?;
+        // The reclaim keys exist at minor 3 only; below it they are unknown
+        // keys, refused as before.
+        let (enroll, proof) = if minor >= DIR_RECLAIM_MINOR {
+            (
+                reclaim_key_field(f.optional(5))?,
+                bytes_field(f.optional(6))?,
+            )
+        } else {
+            (None, None)
+        };
         f.finish()?;
         if ciphertext.len() > DIR_ENTRY_MAX {
             return Err(fail("too_large"));
         }
         self.once(&ep, "/v1/dir/put", id, body, |s| {
-            if s.deleted_slots.contains(&slot_id) {
+            if let Some(r) = s.live_reservation(&slot_id) {
+                let account = s.endpoints[&ep].account;
+                // Another account, or a write with no proof, sees no slot.
+                let (true, Some(proof)) = (r.account == account, proof.as_deref()) else {
+                    return Err(fail("not_found"));
+                };
+                if version != 1 {
+                    return Err(fail("conflict"));
+                }
+                let key = PublicKey::from_sec1(&r.key).map_err(|_| fail("internal"))?;
+                let expected = Expected {
+                    slot: &slot_id,
+                    account: &account,
+                    endpoint: &ep,
+                    op: ReclaimOp::Put,
+                    nonce: &r.nonce,
+                    ciphertext: Some(&ciphertext),
+                };
+                Reclaim::verify(proof, &key, &expected).map_err(|_| fail("forbidden"))?;
+                s.reserved.remove(&slot_id);
+                s.reclaims += 1;
+                s.slots.insert(
+                    slot_id,
+                    Slot {
+                        owner: ep,
+                        version: 1,
+                        ciphertext,
+                        history: Vec::new(),
+                        reclaim: Some(enroll.unwrap_or(r.key)),
+                    },
+                );
+                return Ok(map(vec![]));
+            }
+            if s.deleted_slots.contains(&slot_id) || proof.is_some() {
                 return Err(fail("not_found"));
             }
             match s.slots.get_mut(&slot_id) {
@@ -1710,6 +1853,9 @@ impl State {
                     let old = std::mem::replace(&mut slot.ciphertext, ciphertext);
                     slot.history.push((slot.version, old));
                     slot.version = version;
+                    if enroll.is_some() {
+                        slot.reclaim = enroll;
+                    }
                 }
                 None => {
                     if version != 1 {
@@ -1726,12 +1872,28 @@ impl State {
                             version,
                             ciphertext,
                             history: Vec::new(),
+                            reclaim: enroll,
                         },
                     );
                 }
             }
             Ok(map(vec![]))
         })
+    }
+
+    /// `dir/reserve` (minor 3): the nonce of a slot reserved for the
+    /// caller's account, `not_found` for anything else.
+    fn dir_reserve(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
+        let mut f = Fields::decode(body)?;
+        let slot_id: [u8; 32] = f.fixed(1)?;
+        f.finish()?;
+        let account = self.endpoints[&ep].account;
+        match self.live_reservation(&slot_id) {
+            Some(r) if r.account == account => {
+                Ok(map(vec![(1, bytes(&r.nonce)), (2, Value::Uint(r.until))]))
+            }
+            _ => Err(fail("not_found")),
+        }
     }
 
     fn dir_get(&mut self, body: &[u8]) -> Answer {
@@ -1745,12 +1907,40 @@ impl State {
         ]))
     }
 
-    fn dir_delete(&mut self, ep: [u8; 16], body: &[u8]) -> Answer {
+    fn dir_delete(&mut self, ep: [u8; 16], body: &[u8], minor: u64) -> Answer {
         let mut f = Fields::decode(body)?;
         let slot_id: [u8; 32] = f.fixed(1)?;
+        let proof = if minor >= DIR_RECLAIM_MINOR {
+            bytes_field(f.optional(2))?
+        } else {
+            None
+        };
         f.finish()?;
         if self.refuse_deletes.contains(&slot_id) {
             return Err(fail("internal"));
+        }
+        if let Some(r) = self.live_reservation(&slot_id) {
+            let account = self.endpoints[&ep].account;
+            if r.account != account {
+                return Err(fail("not_found"));
+            }
+            // Without a proof nothing changes; a wrong one is refused.
+            let Some(proof) = proof else {
+                return Ok(map(vec![]));
+            };
+            let key = PublicKey::from_sec1(&r.key).map_err(|_| fail("internal"))?;
+            let expected = Expected {
+                slot: &slot_id,
+                account: &account,
+                endpoint: &ep,
+                op: ReclaimOp::Delete,
+                nonce: &r.nonce,
+                ciphertext: None,
+            };
+            Reclaim::verify(&proof, &key, &expected).map_err(|_| fail("forbidden"))?;
+            self.reserved.remove(&slot_id);
+            self.deleted_slots.insert(slot_id);
+            return Ok(map(vec![]));
         }
         match self.slots.get(&slot_id) {
             Some(slot) if slot.owner != ep => Err(fail("not_found")),
@@ -2453,9 +2643,53 @@ impl PlusStandIn {
         }
     }
 
+    /// Play a Plus without directory reclaim: minor 3 on `/v1/dir/*` is
+    /// refused with `version` like any minor above `serve_minor`.
+    pub fn set_dir_reclaim(&self, on: bool) {
+        self.s().dir_reclaim = on;
+    }
+
+    /// The slot ids reserved now (i451 R1c).
+    pub fn reserved_slots(&self) -> Vec<[u8; 32]> {
+        let mut ids: Vec<[u8; 32]> = self.s().reserved.keys().copied().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Whether `slot` is tombstoned: never served or taken again.
+    pub fn slot_tombstoned(&self, slot: [u8; 32]) -> bool {
+        self.s().deleted_slots.contains(&slot)
+    }
+
+    /// The reclaim key enrolled on a live slot.
+    pub fn slot_reclaim_key(&self, slot: [u8; 32]) -> Option<[u8; 65]> {
+        self.s().slots.get(&slot).and_then(|x| x.reclaim)
+    }
+
+    /// Successful reclaims so far.
+    pub fn reclaims(&self) -> usize {
+        self.s().reclaims
+    }
+
+    /// Let every reservation run out now: each becomes a tombstone.
+    pub fn expire_reservations(&self) {
+        let mut s = self.s();
+        let ids: Vec<[u8; 32]> = s.reserved.keys().copied().collect();
+        for id in ids {
+            s.reserved.remove(&id);
+            s.deleted_slots.insert(id);
+        }
+    }
+
+    /// The account's owner removes `ep` (another device's Remove): its
+    /// slots and its reservations are tombstoned.
+    pub fn remove_endpoint(&self, ep: [u8; 16]) {
+        self.s().unlink_now(ep, false);
+    }
+
     /// Unlink an endpoint from the website (dashboard Devices → Unlink).
     pub fn unlink_endpoint(&self, ep: [u8; 16]) {
-        self.s().unlink_now(ep);
+        self.s().unlink_now(ep, false);
     }
 
     /// Delete an account: every endpoint of it is unlinked.
@@ -2468,7 +2702,18 @@ impl PlusStandIn {
             .map(|(id, _)| *id)
             .collect();
         for ep in eps {
-            s.unlink_now(ep);
+            s.unlink_now(ep, false);
+        }
+        // Closing the account tombstones what it had reserved.
+        let gone: Vec<[u8; 32]> = s
+            .reserved
+            .iter()
+            .filter(|(_, r)| r.account == account)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            s.reserved.remove(&id);
+            s.deleted_slots.insert(id);
         }
     }
 
@@ -3118,6 +3363,7 @@ impl PlusStandIn {
             version: 0,
             ciphertext: Vec::new(),
             history: Vec::new(),
+            reclaim: None,
         });
         entry.version = version;
         entry.ciphertext = ciphertext;
