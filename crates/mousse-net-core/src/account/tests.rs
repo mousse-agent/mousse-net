@@ -991,3 +991,46 @@ fn a_verifier_off_the_list_checks_everything_but_its_own_membership() {
         Err(ListError::NotMember(_))
     ));
 }
+
+#[test]
+fn on_a_list_above_64_computers_a_named_device_verifies_and_an_unlisted_one_is_refused() {
+    use crate::groups_device::{
+        verify_groups_device, GroupsDevice, GroupsDeviceError, SignedGroupsDevice,
+    };
+    let key = soft(0x70);
+    let pin = pin_of(&key);
+    let devices: Vec<Device> = (0..100u8)
+        .map(|i| Device::new(0x60 + i, ACCOUNT, 0x10 + i, AccountKind::Computer))
+        .collect();
+    let bytes = list(&key, devices.iter().map(Device::listed).collect(), (1, 1)).sign(&key);
+    let verified =
+        verify_list_for_account(&bytes, &pin, ACCOUNT, None, UnixTime(T + 60), SKEW).unwrap();
+    assert_eq!(verified.members.len(), 100);
+
+    let group = [0x47; 16];
+    let device_key = soft(0x05).public_key();
+    let bind = |d: &Device| {
+        let s = d.signed.statement();
+        SignedGroupsDevice::sign(
+            GroupsDevice {
+                account: s.account,
+                endpoint: s.endpoint,
+                identity: s.identity,
+                device_key,
+                group,
+            },
+            &d.identity,
+        )
+        .unwrap()
+    };
+    // The 81st computer, well past the old cap, is named and verifies.
+    let named = &devices[80];
+    let got = verify_groups_device(bind(named).envelope(), &verified, &group, &device_key).unwrap();
+    assert_eq!(got.endpoint, named.signed.statement().endpoint);
+    // A computer of the same account that the list does not name is refused.
+    let unlisted = Device::new(0x20, ACCOUNT, 0xf0, AccountKind::Computer);
+    assert_eq!(
+        verify_groups_device(bind(&unlisted).envelope(), &verified, &group, &device_key),
+        Err(GroupsDeviceError::NotListed)
+    );
+}
