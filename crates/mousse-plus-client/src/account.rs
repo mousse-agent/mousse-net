@@ -112,8 +112,16 @@ impl Plus {
     /// within [`LIST_MINOR_RETRY_SECS`] of this link's Plus refusing that
     /// with `version`. A refusal sends this request once more at 1.1 and
     /// starts the hour; the first list request after it asks 1.2 again.
-    /// Any other answer, error or not, is final. No timer: it rides on the
-    /// list requests that are made anyway.
+    /// In that hour a `version` answer at 1.1 (an upgraded Plus refuses 1.1
+    /// for an account above 64 members) ends it at once and asks 1.2 once
+    /// more. Never more than two requests a call. Only an explicit
+    /// `version` code falls back: any other answer (a refusal of the
+    /// credentials, of the request, `quota`, `not_found`, no answer at all)
+    /// is final. No timer: it rides on the list requests made anyway.
+    ///
+    /// Sending the same request again is safe: Plus checks the version
+    /// before it routes, so a `version` refusal applied nothing, and the
+    /// member post carries its request id, which Plus dedupes.
     async fn list_route(
         &self,
         path: &str,
@@ -143,9 +151,28 @@ impl Plus {
             }
         };
         if refused {
-            return self
+            return match self
                 .bearer_bound(path, Some(body), ACCOUNT_MINOR, extra, bound, Replay::Safe)
-                .await;
+                .await
+            {
+                // The remembered refusal is stale: Plus wants 1.2 now.
+                Err(Failure::Plus(e)) if e.code == "version" => {
+                    *self
+                        .list_minor_refused
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    self.bearer_bound(
+                        path,
+                        Some(body),
+                        ACCOUNT_LIST_MINOR,
+                        extra,
+                        bound,
+                        Replay::Safe,
+                    )
+                    .await
+                }
+                other => other,
+            };
         }
         match self
             .bearer_bound(
