@@ -518,10 +518,12 @@ pub struct Plus {
     /// The link generation whose Plus answered `version` to the directory
     /// reclaim minor, and when (monotonic ms): see [`crate::dir`].
     pub(crate) dir_reclaim_refused: Mutex<Option<(u64, u64)>>,
-    /// The link generation (plus one; 0: none) whose Plus refused the list
-    /// routes at [`crate::account::ACCOUNT_LIST_MINOR`]: they go at 1.1
-    /// for that link. A new link asks 1.2 again.
-    pub(crate) list_minor_refused: std::sync::atomic::AtomicU64,
+    /// The link generation whose Plus refused the list routes at
+    /// [`crate::account::ACCOUNT_LIST_MINOR`], and when (monotonic ms):
+    /// they go at 1.1 for that link until
+    /// [`crate::account::LIST_MINOR_RETRY_SECS`] have passed. A new link
+    /// asks 1.2 again at once.
+    pub(crate) list_minor_refused: Mutex<Option<(u64, u64)>>,
 }
 
 fn platform() -> String {
@@ -635,7 +637,7 @@ impl Plus {
             handoff: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
             dir_reclaim_refused: Mutex::new(None),
-            list_minor_refused: std::sync::atomic::AtomicU64::new(0),
+            list_minor_refused: Mutex::new(None),
         });
         plus.link
             .send_modify(|link| link.state = LinkState::from_file(&plus.load()));
@@ -4815,13 +4817,79 @@ mod tests {
         let p = platform();
         assert!(!p.is_empty() && p.len() <= 64 && p.contains(' '));
     }
-    /// A client of `standin` with a link approved.
+
+    /// Wall time as the system has it; monotonic time that a test moves on.
     #[cfg(feature = "standin")]
-    async fn linked_client(
+    #[derive(Debug)]
+    struct ShiftClock {
+        real: mousse_net_io::SystemClock,
+        shift_ms: std::sync::atomic::AtomicU64,
+    }
+
+    #[cfg(feature = "standin")]
+    impl ShiftClock {
+        fn new() -> Self {
+            Self {
+                real: mousse_net_io::SystemClock::new(),
+                shift_ms: std::sync::atomic::AtomicU64::new(0),
+            }
+        }
+
+        fn advance(&self, ms: u64) {
+            self.shift_ms
+                .fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(feature = "standin")]
+    impl Clock for ShiftClock {
+        fn now(&self) -> mousse_net_core::time::UnixTime {
+            self.real.now()
+        }
+
+        fn mono(&self) -> mousse_net_core::time::Millis {
+            let shift = self.shift_ms.load(std::sync::atomic::Ordering::SeqCst);
+            mousse_net_core::time::Millis(self.real.mono().0 + shift)
+        }
+    }
+
+    /// A client of `standin` on `clock`, with a link approved.
+    #[cfg(feature = "standin")]
+    async fn list_client(
         standin: &crate::standin::PlusStandIn,
         tag: &str,
+        clock: Arc<ShiftClock>,
     ) -> (Arc<Plus>, mpsc::UnboundedReceiver<Json>, PathBuf) {
-        let (plus, rx, dir) = standin_client(standin, tag);
+        let dir = std::env::temp_dir().join(format!(
+            "mousse-plus-client-{tag}-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<4>())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let keys = FlakyKeys {
+            key: Mutex::new(Some(SoftwareKey::generate(
+                &mut mousse_net_io::rng::os_rng(),
+            ))),
+            failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let settings = Settings {
+            retry_first_ms: 10,
+            retry_max_ms: 50,
+            ..Settings::default()
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let plus = Plus::open(
+            Some(&standin.url()),
+            &dir,
+            clock,
+            Box::new(keys),
+            settings,
+            crate::no_log(),
+            tx,
+            crate::system_resolver(),
+        )
+        .unwrap()
+        .unwrap();
         relink(standin, &plus).await;
         (plus, rx, dir)
     }
@@ -4846,6 +4914,9 @@ mod tests {
     const DEVICES: &str = "/v1/account/devices";
     #[cfg(feature = "standin")]
     const MEMBER: &str = "/v1/account/member";
+    /// Just past the hour a refusal of 1.2 holds.
+    #[cfg(feature = "standin")]
+    const PAST_THE_HOUR_MS: u64 = crate::account::LIST_MINOR_RETRY_SECS * 1000 + 1;
 
     /// A Plus that serves 1.2: one request each, at 1.2, and an error
     /// other than `version` is the answer.
@@ -4854,7 +4925,8 @@ mod tests {
     async fn the_list_routes_go_once_at_minor_2_to_a_plus_that_serves_it() {
         let standin = crate::standin::PlusStandIn::start();
         standin.serve_minor(2);
-        let (plus, _rx, dir) = linked_client(&standin, "list-minor-2").await;
+        let (plus, _rx, dir) =
+            list_client(&standin, "list-minor-2", Arc::new(ShiftClock::new())).await;
         let _ = plus.account_devices(None, 0).await;
         assert_eq!(standin.request_minors(DEVICES), vec![2]);
         let e = plus.account_member([1; 16], b"x").await.unwrap_err();
@@ -4863,14 +4935,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A Plus that serves 1.1 only: the first list request is refused at
-    /// 1.2 and sent once more at 1.1; every later one on this link goes at
-    /// 1.1 straight away, member posts included; a new link asks 1.2 again.
+    /// A Plus that serves 1.1 only, then is upgraded on the same link: one
+    /// refusal, 1.1 within the hour (member posts too), and after the hour
+    /// 1.2 again, which then stays.
     #[cfg(feature = "standin")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_older_plus_gets_the_list_routes_at_minor_1_after_one_refusal() {
+    async fn an_upgraded_plus_gets_minor_2_again_after_the_hour_on_the_same_link() {
         let standin = crate::standin::PlusStandIn::start();
-        let (plus, _rx, dir) = linked_client(&standin, "list-minor-1").await;
+        let clock = Arc::new(ShiftClock::new());
+        let (plus, _rx, dir) = list_client(&standin, "list-upgrade", clock.clone()).await;
+        let link = plus.link_generation();
         let _ = plus.account_devices(None, 0).await;
         assert_eq!(standin.request_minors(DEVICES), vec![2, 1]);
         let _ = plus.account_devices(None, 0).await;
@@ -4882,26 +4956,94 @@ mod tests {
         let e = plus.account_member([1; 16], b"x").await.unwrap_err();
         assert_eq!(e.word(), "invalid");
         assert_eq!(standin.request_minors(MEMBER), vec![1]);
+        // Plus is upgraded; within the hour the client still says 1.1.
+        standin.serve_minor(2);
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 1]);
+        clock.advance(PAST_THE_HOUR_MS);
+        let _ = plus.account_devices(None, 0).await;
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 1, 2, 2]);
+        let _ = plus.account_member([2; 16], b"y").await.unwrap_err();
+        assert_eq!(standin.request_minors(MEMBER), vec![1, 2]);
+        assert_eq!(plus.link_generation(), link, "the same link throughout");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An older Plus that stays older: at most one refused request an
+    /// hour, and a new link asks 1.2 again at once.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_plus_is_asked_minor_2_once_an_hour_and_on_a_new_link() {
+        let standin = crate::standin::PlusStandIn::start();
+        let clock = Arc::new(ShiftClock::new());
+        let (plus, _rx, dir) = list_client(&standin, "list-older", clock.clone()).await;
+        let _ = plus.account_devices(None, 0).await;
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1]);
+        clock.advance(PAST_THE_HOUR_MS);
+        let _ = plus.account_devices(None, 0).await;
+        let _ = plus.account_devices(None, 0).await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 2, 1, 1]);
         // A new link: Plus may have been upgraded meanwhile.
         plus.unlink().await.unwrap();
         relink(&standin, &plus).await;
         let _ = plus.account_devices(None, 0).await;
-        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 2, 1]);
+        assert_eq!(
+            standin.request_minors(DEVICES),
+            vec![2, 1, 1, 2, 1, 1, 2, 1]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The member post alone on an older Plus: one refusal, one more try.
+    /// The member post alone: one refusal, 1.1 within the hour, and 1.2
+    /// again past it once Plus is upgraded.
     #[cfg(feature = "standin")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_member_post_to_an_older_plus_falls_back_once() {
+    async fn a_member_post_falls_back_once_and_asks_minor_2_again_after_the_hour() {
         let standin = crate::standin::PlusStandIn::start();
-        let (plus, _rx, dir) = linked_client(&standin, "member-minor-1").await;
+        let clock = Arc::new(ShiftClock::new());
+        let (plus, _rx, dir) = list_client(&standin, "member-upgrade", clock.clone()).await;
         let e = plus.account_member([1; 16], b"x").await.unwrap_err();
         assert_eq!(e.word(), "invalid", "the 1.1 answer");
         assert_eq!(standin.request_minors(MEMBER), vec![2, 1]);
         let _ = plus.account_member([2; 16], b"y").await.unwrap_err();
         assert_eq!(standin.request_minors(MEMBER), vec![2, 1, 1]);
-        assert_eq!(standin.request_count(MEMBER), 3);
+        standin.serve_minor(2);
+        clock.advance(PAST_THE_HOUR_MS);
+        let _ = plus.account_member([3; 16], b"z").await.unwrap_err();
+        let _ = plus.account_member([4; 16], b"w").await.unwrap_err();
+        assert_eq!(standin.request_minors(MEMBER), vec![2, 1, 1, 2, 2]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh device list fetch rides the same list minor: refused at 1.2
+    /// by an older Plus, 1.1 within the hour, and 1.2 again past it once
+    /// Plus is upgraded, with Plus's proof in the answer.
+    #[cfg(feature = "standin")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_fetch_after_an_upgrade_past_the_hour_declares_minor_2() {
+        let standin = crate::standin::PlusStandIn::start();
+        let clock = Arc::new(ShiftClock::new());
+        let (plus, _rx, dir) = list_client(&standin, "fresh-upgrade", clock.clone()).await;
+        let endpoint = plus.endpoint_id().unwrap();
+        let still = || true;
+        let _ = plus
+            .account_devices_fresh_for(endpoint, &still, &[7; 32])
+            .await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1]);
+        let _ = plus
+            .account_devices_fresh_for(endpoint, &still, &[8; 32])
+            .await;
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1]);
+        standin.serve_minor(2);
+        clock.advance(PAST_THE_HOUR_MS);
+        let (_, proof) = plus
+            .account_devices_fresh_for(endpoint, &still, &[9; 32])
+            .await
+            .unwrap();
+        assert_eq!(standin.request_minors(DEVICES), vec![2, 1, 1, 2]);
+        assert!(proof.is_some(), "Plus's proof comes with the 1.2 answer");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4911,7 +5053,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn other_errors_on_the_list_routes_are_not_retried() {
         let standin = crate::standin::PlusStandIn::start();
-        let (plus, _rx, dir) = linked_client(&standin, "list-other-error").await;
+        let (plus, _rx, dir) =
+            list_client(&standin, "list-other-error", Arc::new(ShiftClock::new())).await;
         standin.fail_next(DEVICES, "forbidden", 403, None);
         let e = plus.account_devices(None, 0).await.unwrap_err();
         assert_eq!(e.word(), "forbidden");
