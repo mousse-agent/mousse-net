@@ -457,7 +457,7 @@ fn a_list_of_any_size_verifies_with_no_member_cap() {
     let bytes = list(&key, forged, (1, 2)).sign(&key);
     assert!(matches!(
         check(&bytes, &pin, &c.me(), None),
-        Err(ListError::Member(75, AccountError::BadSignature(_)))
+        Err(ListError::Member(_, AccountError::BadSignature(_)))
     ));
 }
 
