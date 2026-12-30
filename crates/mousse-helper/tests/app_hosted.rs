@@ -538,7 +538,44 @@ fn plus_hosted_a_new_link_gets_its_own_handle_blocks_and_mailbox() {
     // A moves to a port B does not know: only the new hosted handle
     // reaches it (the old one released what it held and ended).
     a.kill();
-    let _a = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
-    let up = dial_up(&mut b, &host);
+    let a2 = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
+    // DIAGNOSTIC (CI-only branch): dial without panicking, then print
+    // sanitized logs and the stand-in's account route counts.
+    let start = Instant::now();
+    let mut last = Value::Null;
+    let mut up = None;
+    while start.elapsed() < WAIT * 3 {
+        let reply = b.request("dial", json!({"identity": host}));
+        if let Some(conn) = reply["conn"].as_u64() {
+            up = Some(b.event("conn.up", |m| m["conn"] == conn));
+            break;
+        }
+        last = reply;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let clean = |s: String| -> String {
+        let lines: Vec<&str> = s
+            .lines()
+            .filter(|l| {
+                let l = l.to_ascii_lowercase();
+                !(l.contains("token") || l.contains("bearer") || l.contains("secret") || l.contains("key="))
+            })
+            .collect();
+        lines[lines.len().saturating_sub(250)..].join("\n")
+    };
+    for path in [
+        "/v1/account/member",
+        "/v1/account/devices",
+        "/v1/account/approvals",
+        "/v1/dir/put",
+        "/v1/dir/get",
+        "/v1/relay/handle",
+    ] {
+        eprintln!("DIAG count {path} = {}", fleet.plus.request_count(path));
+    }
+    eprintln!("DIAG dial result: {:?} last: {last}", up.as_ref().map(|u| u["route"]["kind"].clone()));
+    eprintln!("DIAG ===== hostA (restarted) stderr =====\n{}", clean(a2.err()));
+    eprintln!("DIAG ===== peerB stderr =====\n{}", clean(b.err()));
+    let up = up.expect("dial never worked (see DIAG above)");
     assert_eq!(up["route"]["kind"], "relay", "{up}");
 }
