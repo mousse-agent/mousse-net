@@ -1666,6 +1666,12 @@ impl crate::engine::mailbox::PairSource for Pairs {
         let manifest = guard(&shared.relay.manifest);
         manifest.as_ref().map(|(_, envelope)| envelope.encode())
     }
+
+    fn reclaim_key(&self, slot: &[u8; 32]) -> Option<mousse_net_core::identity::SoftwareKey> {
+        let shared = self.0.upgrade()?;
+        let seed = shared.relay.seed().ok()?;
+        mousse_net_core::dir_reclaim::reclaim_key(seed, slot).ok()
+    }
 }
 
 /// Caller: the pair secret the host `pin` sent on `mousse-keys`.

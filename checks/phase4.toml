@@ -252,3 +252,25 @@ env = { RUSTFLAGS = '--cfg mousse_control="mailbox-outlives-link"' }
 name = "trust-from-plus"
 breaks = "mail is acted on without opening it with a pairing's mail key"
 env = { RUSTFLAGS = '--cfg mousse_control="trust-from-plus"' }
+
+[[check]]
+id = "phase4.dir-reclaim"
+title = "A host's pairing slot survives its own sign-out as a reservation and its next link takes it back with a proof signed by the slot's reclaim key; another account, a wrong key, slot, endpoint, account, operation or content, and a used nonce are refused; a removal, an account close and an expired reservation leave a tombstone that never comes back"
+plan = "i451 R1c (Plus directory reclaim); docs/phase34-design.md B.12"
+targets = ["windows-x64", "linux-x64"]
+min_tests = 23
+
+[[check.local]]
+target = "windows-x64"
+host = "windows-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-plus-client", "-p", "mousse-helper", "--features", "mousse-plus-client/standin", "--no-fail-fast", "--", "dir_reclaim"]
+
+[[check.local]]
+target = "linux-x64"
+host = "linux-x86_64"
+command = ["cargo", "test", "-p", "mousse-net-core", "-p", "mousse-plus-client", "-p", "mousse-helper", "--features", "mousse-plus-client/standin", "--no-fail-fast", "--", "dir_reclaim"]
+
+[[check.control]]
+name = "dir-reclaim-unsigned"
+breaks = "a reclaim proof counts without the slot's reclaim key's signature, so anyone who learns a reserved slot id and a nonce takes the host's slot"
+env = { RUSTFLAGS = '--cfg mousse_control="dir-reclaim-unsigned"' }

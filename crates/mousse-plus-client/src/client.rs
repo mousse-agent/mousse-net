@@ -468,7 +468,7 @@ pub trait PlusKeyStore: Send + Sync {
 pub struct Plus {
     dir: PathBuf,
     pub(crate) transport: Transport,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     keys: Box<dyn PlusKeyStore>,
     key: Mutex<Option<Arc<dyn PlusSigner>>>,
     settings: Settings,
@@ -515,6 +515,9 @@ pub struct Plus {
     handoff: Mutex<Option<(String, HandoffCodes)>>,
     /// A handoff code arrived: the poll goes now rather than after its wait.
     wake: tokio::sync::Notify,
+    /// The link generation whose Plus answered `version` to the directory
+    /// reclaim minor, and when (monotonic ms): see [`crate::dir`].
+    pub(crate) dir_reclaim_refused: Mutex<Option<(u64, u64)>>,
 }
 
 fn platform() -> String {
@@ -627,6 +630,7 @@ impl Plus {
             returning: Mutex::new(None),
             handoff: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
+            dir_reclaim_refused: Mutex::new(None),
         });
         plus.link
             .send_modify(|link| link.state = LinkState::from_file(&plus.load()));

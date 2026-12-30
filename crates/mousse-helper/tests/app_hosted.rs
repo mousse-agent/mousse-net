@@ -493,6 +493,164 @@ fn plus_hosted_after_a_restart_the_overlap_end_releases_the_old_handle_s_blocks(
 /// reaches it through the hosted relay. (Keeping the old handle and token
 /// left the new endpoint with no handle and no blocks, and its inbox
 /// fetch answered 404, also after a restart.)
+/// i451, cause (a): a peer that was away while the host restarted on a
+/// port it does not know reaches it through the hosted relay once the host
+/// registers again. Nothing about the host's link changed, so the peer's
+/// copy of the host's routes is still right. Expected to pass: the host's
+/// registration after a restart is not what fails.
+#[test]
+fn plus_hosted_a_peer_away_across_the_hosts_restart_reaches_it_through_the_relay() {
+    let fleet = Fleet::start(1);
+    let (a_end, mut a, b_end, mut b, _) =
+        funded_pair(&fleet, "hro", false, &[], &[fleet.destination(0)]);
+    let host = a.identity.clone();
+    b.kill();
+    a.kill();
+    let _a = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
+    let mut b = app(&b_end, "peerB", &fleet.plus.url(), false, &[]);
+    let up = dial_up(&mut b, &host);
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+}
+
+/// i451, cause (b): a peer that was away while the host linked again holds
+/// the host's old routes (the old link's hosted handle, now released). The
+/// design's way back is the host's directory slot: after a refused relay
+/// dial the peer reads it and takes the newer manifest. The slot id comes
+/// from the pairing alone, and unlinking deleted it at Plus, which never
+/// serves or takes a deleted id again, so the relinked host cannot write
+/// it. Expected to fail with `relay_refused` until the time runs out: the
+/// intermittent failure of the relink test is this path, taken when the
+/// peer misses the host's new manifest before the host is killed.
+#[test]
+fn plus_hosted_a_peer_away_across_the_hosts_relink_still_reaches_it() {
+    let fleet = Fleet::start(1);
+    let (a_end, mut a, b_end, mut b, _) =
+        funded_pair(&fleet, "hrm", false, &[], &[fleet.destination(0)]);
+    let host = a.identity.clone();
+    let old = fleet.plus.linked_endpoints()[0];
+    // B is away while A links again: it never hears A's new routes live.
+    b.kill();
+    a.call("plus.unlink", json!({}));
+    a.event("plus.link", |m| m["state"] == "unlinked");
+    link(&mut a, &fleet);
+    fleet.until("the host linked again", |f| {
+        let linked = f.plus.linked_endpoints();
+        linked.len() == 1 && linked[0] != old
+    });
+    let new = fleet.plus.linked_endpoints()[0];
+    fleet.until("a handle admitted for the new endpoint", |f| {
+        f.plus.handle_owners().iter().any(|(_, ep)| *ep == new)
+    });
+    fleet.until("the new link's inbox", |f| {
+        f.plus.inbox_owners().contains(&new)
+    });
+    // A moves to a port B does not know; B comes back and can only find it
+    // through Plus (A's directory slot) and the new hosted handle.
+    a.kill();
+    let _a = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
+    let mut b = app(&b_end, "peerB", &fleet.plus.url(), false, &[]);
+    let up = dial_up(&mut b, &host);
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+}
+
+/// Sign `a` out and back in as a new endpoint: returns the new one. The
+/// stand-in's state is the signal (an app's past events match again).
+fn relink_host(a: &mut App, fleet: &Fleet) -> [u8; 16] {
+    let old = fleet.plus.linked_endpoints();
+    a.call("plus.unlink", json!({}));
+    fleet.until("the host signed out", |f| {
+        f.plus.linked_endpoints().iter().all(|e| !old.contains(e))
+    });
+    link(a, fleet);
+    fleet.until("the host linked again", |f| {
+        f.plus.linked_endpoints().iter().any(|e| !old.contains(e))
+    });
+    fleet
+        .plus
+        .linked_endpoints()
+        .into_iter()
+        .find(|e| !old.contains(e))
+        .unwrap()
+}
+
+/// i451 R1c: a peer away while the host signs out and back in three times,
+/// then restarts on a port the peer does not know, finds the host's routes
+/// in its pairing slot (taken back after every link) and dials it through
+/// the hosted relay, reading the slot no more often than its cadence.
+#[test]
+fn plus_hosted_dir_reclaim_a_peer_away_across_three_relinks_reaches_the_host() {
+    let fleet = Fleet::start(1);
+    let (a_end, mut a, b_end, mut b, _) =
+        funded_pair(&fleet, "hr3", false, &[], &[fleet.destination(0)]);
+    let host = a.identity.clone();
+    fleet.until("the pairing slot written and enrolled", |f| {
+        f.plus.enrolled_slots().len() == 1
+    });
+    b.kill();
+    for n in 1..=3 {
+        let new = relink_host(&mut a, &fleet);
+        fleet.until("the pairing slot taken back", |f| f.plus.reclaims() >= n);
+        fleet.until("a handle admitted for the new endpoint", |f| {
+            f.plus.handle_owners().iter().any(|(_, ep)| *ep == new)
+        });
+    }
+    a.kill();
+    let _a = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
+    let reads = fleet.plus.request_count("/v1/dir/get");
+    let started = Instant::now();
+    let mut b = app(&b_end, "peerB", &fleet.plus.url(), false, &[]);
+    let up = dial_up(&mut b, &host);
+    assert_eq!(up["route"]["kind"], "relay", "{up}");
+    // At most one slot read per PLUS_SLOT_READ_SECS (10 s here), plus the
+    // first.
+    let read = fleet.plus.request_count("/v1/dir/get") - reads;
+    let bound = started.elapsed().as_secs() / 10 + 2;
+    assert!(read as u64 <= bound, "{read} slot reads, at most {bound}");
+}
+
+/// i451 R1c: the host removes the peer's pairing while it is signed out.
+/// Its next link deletes the reserved slot for good with a proof (a
+/// tombstone), never takes it back, and the peer's dial is refused.
+#[test]
+fn plus_hosted_dir_reclaim_a_pairing_removed_while_signed_out_is_deleted_for_good() {
+    let fleet = Fleet::start(1);
+    let (_a_end, mut a, _b_end, mut b, _) =
+        funded_pair(&fleet, "hru", false, &[], &[fleet.destination(0)]);
+    let host = a.identity.clone();
+    let peer = b.identity.clone();
+    fleet.until("the pairing slot written and enrolled", |f| {
+        f.plus.enrolled_slots().len() == 1
+    });
+    let old = fleet.plus.linked_endpoints();
+    a.call("plus.unlink", json!({}));
+    fleet.until("the host signed out", |f| {
+        f.plus.linked_endpoints().iter().all(|e| !old.contains(e))
+    });
+    fleet.until("its pairing slot reserved", |f| {
+        f.plus.reserved_slots().len() == 1
+    });
+    let slot = fleet.plus.reserved_slots()[0];
+    // The pairing goes while the host is signed out.
+    let grants = a.call("grants.list", json!({}));
+    let grant = grants["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["identity"] == peer.as_str())
+        .unwrap()["grant"]
+        .clone();
+    a.call("grant.remove", json!({"grant": grant}));
+    link(&mut a, &fleet);
+    fleet.until("the slot deleted for good", |f| {
+        f.plus.slot_tombstoned(slot)
+    });
+    assert!(fleet.plus.reserved_slots().is_empty());
+    assert_eq!(fleet.plus.reclaims(), 0, "never taken back");
+    assert!(fleet.plus.slot_ciphertext(slot).is_none());
+    let reply = b.request("dial", json!({"identity": host}));
+    assert!(reply["conn"].is_null(), "the peer is refused: {reply}");
+}
+
 #[test]
 fn plus_hosted_a_new_link_gets_its_own_handle_blocks_and_mailbox() {
     let fleet = Fleet::start(1);

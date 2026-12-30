@@ -184,6 +184,7 @@ pub mod codes;
 pub mod conn_id;
 pub mod control;
 pub mod cpace;
+pub mod dir_reclaim;
 pub mod grants;
 pub mod groups_device;
 pub mod groups_slots;

@@ -10,6 +10,7 @@
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 mod account;
+mod dir_reclaim;
 mod direct;
 mod direct_joiner;
 mod relay;
@@ -112,6 +113,7 @@ fn checked_in(name: &str) -> Option<String> {
         "cbor.json",
         "control.json",
         "der-raw.json",
+        "dir-reclaim.json",
         "direct-code.json",
         "direct-host.json",
         "direct-joiner.json",
@@ -3045,6 +3047,7 @@ fn all_vectors() -> Vec<(&'static str, J)> {
         ("relay-admission.json", relay::relay_admission_vectors()),
         ("relay-observe.json", relay_observe::relay_observe_vectors()),
         ("account.json", account::account_vectors()),
+        ("dir-reclaim.json", dir_reclaim::dir_reclaim_vectors()),
     ]
 }
 

@@ -28,8 +28,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mousse_net_core::cbor::Value;
+use mousse_net_core::dir_reclaim::{content_hash, Reclaim, ReclaimOp};
 use mousse_net_core::grants::GrantId;
-use mousse_net_core::identity::IdentityPublicKey;
+use mousse_net_core::identity::{IdentityPublicKey, SoftwareKey};
 use mousse_net_core::manifest::{Envelope, Manifest};
 use mousse_net_core::pairmail::{self, PairSecret};
 use mousse_net_io::rng::random_bytes;
@@ -41,6 +42,7 @@ use super::Engine;
 use crate::applog;
 use crate::plus::proto::{map, DEPOSIT_TOKENS_MAX, DIR_ENTRY_MAX, MAIL_ENVELOPE_MAX};
 use crate::plus::{Failure, Plus};
+use mousse_plus_client::dir::Reclaimable;
 use mousse_plus_client::Replay;
 
 /// The host's mailbox state, in the endpoint's folder.
@@ -58,6 +60,11 @@ pub trait PairSource: Send + Sync {
     /// Caller side: a manifest the host `pin` signed, read from its
     /// directory slot: kept if newer, so its routes reach the dialer.
     fn keep_manifest(&self, _pin: &IdentityPublicKey, _envelope: &[u8]) {}
+    /// Host side: the reclaim key of the pairing slot `slot` (i451 R1c),
+    /// from the relay seed; none without it.
+    fn reclaim_key(&self, _slot: &[u8; 32]) -> Option<SoftwareKey> {
+        None
+    }
 }
 
 /// No pairing material yet (before the relay client provides it).
@@ -84,6 +91,11 @@ struct SlotRecord {
     /// SHA-256 of the manifest last written (hex), so an unchanged
     /// manifest is not written again.
     manifest: String,
+    /// Written under an earlier Plus link: taken back with a proof if
+    /// Plus kept it reserved (or deleted for good with one, when its
+    /// pairing is gone), else written afresh (i451 R1c).
+    #[serde(default)]
+    reclaim: bool,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -121,6 +133,18 @@ fn save(path: &Path, file: &MailboxFile) -> Result<(), Failure> {
     f.version = 1;
     let bytes = serde_json::to_vec(&f).map_err(|e| Failure::local("state_file", e.to_string()))?;
     write_atomic(path, &bytes).map_err(|e| Failure::local("state_file", e.to_string()))
+}
+
+/// The reclaim parts of a pairing slot write: the slot's key, and a proof
+/// when taking it back. None without a key (no relay seed yet).
+fn reclaimable<'a>(
+    key: Option<&'a IdentityPublicKey>,
+    proof: Option<&'a [u8]>,
+) -> Option<Reclaimable<'a>> {
+    key.map(|k| Reclaimable {
+        key: k.as_bytes(),
+        proof,
+    })
 }
 
 fn sha_hex(parts: &[&[u8]]) -> String {
@@ -164,14 +188,33 @@ impl HostMail {
             return Ok(());
         }
         let _l = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if load(&self.path)?.endpoint.as_deref() == Some(endpoint.as_str()) {
+        let old = load(&self.path)?;
+        if old.endpoint.as_deref() == Some(endpoint.as_str()) {
             return Ok(());
         }
         applog::line("mail: a new Plus link, starting the mailbox over");
+        // The inbox and token set start over; the slot ids stay, to be
+        // taken back (or, for a pairing that is gone, deleted for good).
+        let slots = old
+            .slots
+            .into_iter()
+            .map(|(grant, r)| {
+                (
+                    grant,
+                    SlotRecord {
+                        slot: r.slot,
+                        version: 0,
+                        manifest: String::new(),
+                        reclaim: true,
+                    },
+                )
+            })
+            .collect();
         save(
             &self.path,
             &MailboxFile {
                 endpoint: Some(endpoint),
+                slots,
                 ..MailboxFile::default()
             },
         )
@@ -202,11 +245,12 @@ impl HostMail {
         // new slot at the quota cannot keep a removed pairing's slot
         // readable, and the token set loses the removed tag before anything
         // else can fail.
-        self.delete_gone_slots(plus, &pairings).await?;
+        self.delete_gone_slots(plus, &pairings, pairs).await?;
         self.put_tokens(plus, &inbox, &pairings).await?;
         if let Some(manifest) = pairs.manifest() {
             for (grant, _, secret) in &pairings {
-                self.write_slot(plus, *grant, secret, &manifest, &inbox)
+                let key = pairs.reclaim_key(&secret.slot_id());
+                self.write_slot(plus, *grant, secret, &manifest, &inbox, key.as_ref())
                     .await?;
             }
         }
@@ -282,6 +326,11 @@ impl HostMail {
         save(&self.path, &file)
     }
 
+    /// Write one pairing's slot with this manifest and inbox, enrolling its
+    /// reclaim key. A slot written under an earlier link is taken back with
+    /// a proof when Plus kept it reserved; when Plus has no reservation for
+    /// it (never enrolled, expired, tombstoned) it is written afresh, and
+    /// if Plus refuses that too it is left until the manifest changes.
     async fn write_slot(
         &self,
         plus: &Plus,
@@ -289,6 +338,7 @@ impl HostMail {
         secret: &PairSecret,
         manifest: &[u8],
         inbox: &[u8; 32],
+        reclaim_key: Option<&SoftwareKey>,
     ) -> Result<(), Failure> {
         let slot = secret.slot_id();
         let manifest_hash = sha_hex(&[manifest, inbox]);
@@ -298,13 +348,17 @@ impl HostMail {
         };
         if stored
             .as_ref()
-            .is_some_and(|s| s.manifest == manifest_hash && s.slot == hex(&slot))
+            .is_some_and(|s| s.manifest == manifest_hash && s.slot == hex(&slot) && !s.reclaim)
         {
             return Ok(());
         }
-        let mut version = stored
-            .filter(|s| s.slot == hex(&slot))
-            .map_or(1, |s| s.version + 1);
+        let take_back = stored
+            .as_ref()
+            .is_some_and(|s| s.reclaim && s.slot == hex(&slot));
+        let mut version = match &stored {
+            Some(s) if s.slot == hex(&slot) && !take_back => s.version + 1,
+            _ => 1,
+        };
         let sealed = pairmail::seal(
             &secret.slot_key(),
             random_bytes::<24>(),
@@ -316,35 +370,87 @@ impl HostMail {
                 "the manifest is too large for a slot",
             ));
         }
-        let put = |version: u64| {
-            map(vec![
-                (1, rid()),
-                (2, Value::Bytes(slot.to_vec())),
-                (3, Value::Uint(version)),
-                (4, Value::Bytes(sealed.clone())),
-            ])
-        };
-        match plus
-            .post_bearer("/v1/dir/put", &put(version), Replay::Never)
-            .await
-        {
-            Ok(_) => {}
-            Err(Failure::Plus(e)) if e.code == "conflict" => {
-                // A write Plus lost or kept (A.13): read the stored version.
-                let listed = plus
-                    .post_bearer("/v1/dir/list", &map(vec![]), Replay::Safe)
-                    .await?;
-                let current = listed
-                    .maps(1)?
-                    .into_iter()
-                    .find(|s| s.fixed::<32>(1).ok() == Some(slot))
-                    .and_then(|s| s.opt_uint(2))
-                    .unwrap_or(0);
-                version = current + 1;
-                plus.post_bearer("/v1/dir/put", &put(version), Replay::Never)
-                    .await?;
+        let public = reclaim_key.map(SoftwareKey::public_key);
+        let mut reclaimed = false;
+        if let (true, Some(key)) = (take_back, reclaim_key) {
+            if let Some(r) = plus.dir_reserve(&slot).await? {
+                let (account, endpoint) = plus.account_ids().await?;
+                let proof = Reclaim {
+                    slot,
+                    account,
+                    endpoint,
+                    op: ReclaimOp::Put,
+                    nonce: r.nonce,
+                    content: Some(content_hash(&sealed)),
+                }
+                .sign(key);
+                plus.dir_put(
+                    &slot,
+                    1,
+                    &sealed,
+                    reclaimable(public.as_ref(), Some(proof.as_slice())),
+                )
+                .await?;
+                reclaimed = true;
             }
-            Err(e) => return Err(e),
+        }
+        if !reclaimed {
+            match plus
+                .dir_put(&slot, version, &sealed, reclaimable(public.as_ref(), None))
+                .await
+            {
+                Ok(_) => {}
+                Err(Failure::Plus(e)) if e.code == "conflict" => {
+                    // A write Plus lost or kept (A.13), or a reclaim whose
+                    // answer was lost: read the stored version.
+                    let listed = plus
+                        .post_bearer("/v1/dir/list", &map(vec![]), Replay::Safe)
+                        .await?;
+                    let current = listed
+                        .maps(1)?
+                        .into_iter()
+                        .find(|s| s.fixed::<32>(1).ok() == Some(slot))
+                        .and_then(|s| s.opt_uint(2))
+                        .unwrap_or(0);
+                    version = current + 1;
+                    plus.dir_put(&slot, version, &sealed, reclaimable(public.as_ref(), None))
+                        .await?;
+                }
+                Err(Failure::Plus(e)) if take_back && e.code == "not_found" => {
+                    // A reclaim Plus took whose answers were lost (a new
+                    // request at version 1 gets not_found): the slot is
+                    // listed as this endpoint's, so ordinary ownership goes
+                    // on. Otherwise the old link's slot is gone for good,
+                    // tried again only with another manifest.
+                    let listed = plus
+                        .post_bearer("/v1/dir/list", &map(vec![]), Replay::Safe)
+                        .await?;
+                    let current = listed
+                        .maps(1)?
+                        .into_iter()
+                        .find(|s| s.fixed::<32>(1).ok() == Some(slot))
+                        .and_then(|s| s.opt_uint(2));
+                    match current {
+                        Some(current) => {
+                            version = current + 1;
+                            plus.dir_put(
+                                &slot,
+                                version,
+                                &sealed,
+                                reclaimable(public.as_ref(), None),
+                            )
+                            .await?;
+                        }
+                        None => {
+                            applog::line(
+                                "mail: a pairing's slot from the last link is gone at Plus",
+                            );
+                            version = 0;
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         let _l = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = load(&self.path)?;
@@ -354,38 +460,59 @@ impl HostMail {
                 slot: hex(&slot),
                 version,
                 manifest: manifest_hash,
+                reclaim: false,
             },
         );
         save(&self.path, &file)
     }
 
-    /// Delete the slot of every pairing whose grant is gone.
+    /// Delete the slot of every pairing whose grant is gone: a slot taken
+    /// from an earlier link and still reserved is deleted for good with a
+    /// proof (a pairing removed while this computer was signed out).
     async fn delete_gone_slots(
         &self,
         plus: &Plus,
         pairings: &[(GrantId, IdentityPublicKey, PairSecret)],
+        pairs: &dyn PairSource,
     ) -> Result<(), Failure> {
         if cfg!(mousse_control = "keep-removed-slot") {
             // Must-fail control (tests only): a removed pairing's slot stays.
             return Ok(());
         }
-        let gone: Vec<(u64, String)> = {
+        let gone: Vec<(u64, String, bool)> = {
             let _l = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             load(&self.path)?
                 .slots
                 .iter()
                 .filter(|(g, _)| !pairings.iter().any(|(id, _, _)| id.0 == **g))
-                .map(|(g, s)| (*g, s.slot.clone()))
+                .map(|(g, s)| (*g, s.slot.clone(), s.reclaim))
                 .collect()
         };
-        for (grant, slot) in gone {
-            let Ok(id) = unhex(&slot) else { continue };
-            plus.post_bearer(
-                "/v1/dir/delete",
-                &map(vec![(1, Value::Bytes(id))]),
-                Replay::Never,
-            )
-            .await?;
+        for (grant, slot, reclaim) in gone {
+            let Some(id) = unhex(&slot)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+            else {
+                continue;
+            };
+            let mut proof = None;
+            if let (true, Some(key)) = (reclaim, pairs.reclaim_key(&id)) {
+                if let Some(r) = plus.dir_reserve(&id).await? {
+                    let (account, endpoint) = plus.account_ids().await?;
+                    proof = Some(
+                        Reclaim {
+                            slot: id,
+                            account,
+                            endpoint,
+                            op: ReclaimOp::Delete,
+                            nonce: r.nonce,
+                            content: None,
+                        }
+                        .sign(&key),
+                    );
+                }
+            }
+            plus.dir_delete(&id, proof.as_deref()).await?;
             let _l = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut file = load(&self.path)?;
             file.slots.remove(&grant);
