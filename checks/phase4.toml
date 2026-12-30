@@ -258,7 +258,7 @@ id = "phase4.dir-reclaim"
 title = "A host's pairing slot survives its own sign-out as a reservation and its next link takes it back with a proof signed by the slot's reclaim key; another account, a wrong key, slot, endpoint, account, operation or content, and a used nonce are refused; a removal, an account close and an expired reservation leave a tombstone that never comes back"
 plan = "i451 R1c (Plus directory reclaim); docs/phase34-design.md B.12"
 targets = ["windows-x64", "linux-x64"]
-min_tests = 17
+min_tests = 19
 
 [[check.local]]
 target = "windows-x64"
