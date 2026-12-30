@@ -1,6 +1,8 @@
 //! The account trust routes (`docs/account-trust-design.md` §4.4 and §16),
-//! at API minor 1. The bytes they carry are checked by `mousse_net_core::account`;
-//! this module only moves them.
+//! at API minor 1, except the list routes (`account/member` and
+//! `account/devices`), sent at minor 2 ([`ACCOUNT_LIST_MINOR`]) with one
+//! fallback to 1.1 for a Plus that does not serve it. The bytes they carry
+//! are checked by `mousse_net_core::account`; this module only moves them.
 
 use std::time::Duration;
 
@@ -12,6 +14,21 @@ use crate::proto;
 
 /// The API minor that serves account trust.
 pub const ACCOUNT_MINOR: u32 = 1;
+
+/// The API minor of the list routes (`account/member`, `account/devices`):
+/// 2 means this build's list verifier has no member cap, so Plus may let
+/// the account grow past 64 members once every member's latest devices
+/// request says so. A Plus that answers `version` gets the same request
+/// once more at [`ACCOUNT_MINOR`], and every later one for that link for
+/// [`LIST_MINOR_RETRY_SECS`].
+pub const ACCOUNT_LIST_MINOR: u32 = 2;
+
+/// How long a Plus's refusal of [`ACCOUNT_LIST_MINOR`] holds: list requests
+/// go at 1.1 for this long, then the next one asks 1.2 again, so a client
+/// linked for weeks picks up a Plus upgrade within the hour (at most one
+/// refused request an hour against an older Plus). Seconds on the
+/// client's monotonic clock; a new link starts over at once.
+pub const LIST_MINOR_RETRY_SECS: u64 = 3600;
 
 /// The longest wait a device list request may ask for (§4.4).
 pub const DEVICES_WAIT_MAX_SECS: u64 = 50;
@@ -86,16 +103,100 @@ impl Plus {
         envelope: &[u8],
     ) -> Result<(), Failure> {
         let body = proto::member_request(&request_id, envelope);
-        self.bearer_bound(
-            "/v1/account/member",
-            Some(&body),
-            ACCOUNT_MINOR,
-            Duration::ZERO,
-            bound,
-            Replay::Safe,
-        )
-        .await?;
+        self.list_route("/v1/account/member", &body, Duration::ZERO, bound)
+            .await?;
         Ok(())
+    }
+
+    /// A list route at [`ACCOUNT_LIST_MINOR`], or at [`ACCOUNT_MINOR`]
+    /// within [`LIST_MINOR_RETRY_SECS`] of this link's Plus refusing that
+    /// with `version`. A refusal sends this request once more at 1.1 and
+    /// starts the hour; the first list request after it asks 1.2 again.
+    /// In that hour a `version` answer at 1.1 (an upgraded Plus refuses 1.1
+    /// for an account above 64 members) ends it at once and asks 1.2 once
+    /// more. Never more than two requests a call. Only an explicit
+    /// `version` code falls back: any other answer (a refusal of the
+    /// credentials, of the request, `quota`, `not_found`, no answer at all)
+    /// is final. No timer: it rides on the list requests made anyway.
+    ///
+    /// Sending the same request again is safe: Plus checks the version
+    /// before it routes, so a `version` refusal applied nothing, and the
+    /// member post carries its request id, which Plus dedupes.
+    async fn list_route(
+        &self,
+        path: &str,
+        body: &[u8],
+        extra: Duration,
+        bound: Option<([u8; 16], Gate<'_>)>,
+    ) -> Result<crate::proto::Answer, Failure> {
+        let gen = self.link_generation();
+        let now = self.clock.mono().0;
+        let refused = {
+            let mut at = self
+                .list_minor_refused
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match *at {
+                Some((g, since))
+                    if Some(g) == gen
+                        && now.saturating_sub(since) < LIST_MINOR_RETRY_SECS * 1000 =>
+                {
+                    true
+                }
+                _ => {
+                    // Another link, or the hour is over: ask 1.2 again.
+                    *at = None;
+                    false
+                }
+            }
+        };
+        if refused {
+            return match self
+                .bearer_bound(path, Some(body), ACCOUNT_MINOR, extra, bound, Replay::Safe)
+                .await
+            {
+                // The remembered refusal is stale: Plus wants 1.2 now.
+                Err(Failure::Plus(e)) if e.code == "version" => {
+                    *self
+                        .list_minor_refused
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    self.bearer_bound(
+                        path,
+                        Some(body),
+                        ACCOUNT_LIST_MINOR,
+                        extra,
+                        bound,
+                        Replay::Safe,
+                    )
+                    .await
+                }
+                other => other,
+            };
+        }
+        match self
+            .bearer_bound(
+                path,
+                Some(body),
+                ACCOUNT_LIST_MINOR,
+                extra,
+                bound,
+                Replay::Safe,
+            )
+            .await
+        {
+            Err(Failure::Plus(e)) if e.code == "version" => {
+                if let Some(g) = gen {
+                    *self
+                        .list_minor_refused
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some((g, self.clock.mono().0));
+                }
+                self.bearer_bound(path, Some(body), ACCOUNT_MINOR, extra, bound, Replay::Safe)
+                    .await
+            }
+            other => other,
+        }
     }
 
     /// `POST /v1/account/devices`: the account's signed device list. With
@@ -131,13 +232,11 @@ impl Plus {
         let wait = wait_secs.min(DEVICES_WAIT_MAX_SECS);
         let body = proto::devices_request(known, wait);
         let answer = self
-            .bearer_bound(
+            .list_route(
                 "/v1/account/devices",
-                Some(&body),
-                ACCOUNT_MINOR,
+                &body,
                 Duration::from_secs(wait),
                 bound,
-                Replay::Safe,
             )
             .await?;
         Ok(answer.bytes(1)?)
