@@ -198,7 +198,7 @@ async fn dir_reclaim_a_signed_out_hosts_slot_is_taken_back_and_reserved_again() 
         &key(),
         ReclaimOp::Put,
         &r.nonce,
-        Some(b"second link"),
+        Some(&b"second link"[..]),
     )
     .await;
     reclaim(&plus, b"second link", &proof).await.unwrap();
@@ -301,11 +301,21 @@ async fn dir_reclaim_another_account_neither_sees_nor_takes_the_reservation() {
     standin.set_account(other.endpoint_id().unwrap(), [0xa2; 16]);
     assert_eq!(other.dir_reserve(&SLOT).await.unwrap(), None);
     // Even with a proof signed by the right key and nonce.
-    let proof = proof_by(&other, &key(), ReclaimOp::Put, &r.nonce, Some(b"taken")).await;
+    let proof = proof_by(
+        &other,
+        &key(),
+        ReclaimOp::Put,
+        &r.nonce,
+        Some(&b"taken"[..]),
+    )
+    .await;
     let e = reclaim(&other, b"taken", &proof).await.unwrap_err();
     assert_eq!(e.word(), "not_found");
     let proof = proof_by(&other, &key(), ReclaimOp::Delete, &r.nonce, None).await;
-    let e = other.dir_delete(&SLOT, Some(&proof)).await.unwrap_err();
+    let e = other
+        .dir_delete(&SLOT, Some(proof.as_slice()))
+        .await
+        .unwrap_err();
     assert_eq!(e.word(), "not_found");
     assert_eq!(standin.reserved_slots(), vec![SLOT]);
     let _ = std::fs::remove_dir_all(dir);
@@ -317,8 +327,11 @@ async fn dir_reclaim_a_proven_delete_tombstones_and_a_rejected_one_changes_nothi
     let standin = PlusStandIn::start();
     let (plus, dir, _) = reserved_host(&standin, "delete").await;
     let r = plus.dir_reserve(&SLOT).await.unwrap().expect("reserved");
-    let wrong = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(b"x")).await;
-    let e = plus.dir_delete(&SLOT, Some(&wrong)).await.unwrap_err();
+    let wrong = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(&b"x"[..])).await;
+    let e = plus
+        .dir_delete(&SLOT, Some(wrong.as_slice()))
+        .await
+        .unwrap_err();
     assert_eq!(e.word(), "forbidden");
     plus.dir_delete(&SLOT, None).await.unwrap();
     assert_eq!(
@@ -327,7 +340,9 @@ async fn dir_reclaim_a_proven_delete_tombstones_and_a_rejected_one_changes_nothi
         "a delete with no proof changes nothing"
     );
     let proof = proof_by(&plus, &key(), ReclaimOp::Delete, &r.nonce, None).await;
-    plus.dir_delete(&SLOT, Some(&proof)).await.unwrap();
+    plus.dir_delete(&SLOT, Some(proof.as_slice()))
+        .await
+        .unwrap();
     assert!(standin.slot_tombstoned(SLOT));
     assert_eq!(plus.dir_reserve(&SLOT).await.unwrap(), None);
     let e = reclaim(&plus, b"again", &proof).await.unwrap_err();
@@ -389,7 +404,7 @@ async fn dir_reclaim_a_removal_racing_a_reclaim_leaves_one_winner() {
     let standin = PlusStandIn::start();
     let (plus, dir, old) = reserved_host(&standin, "race-removal").await;
     let r = plus.dir_reserve(&SLOT).await.unwrap().expect("reserved");
-    let proof = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(b"late")).await;
+    let proof = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(&b"late"[..])).await;
     standin.remove_endpoint(old);
     let e = reclaim(&plus, b"late", &proof).await.unwrap_err();
     assert_eq!(e.word(), "not_found");
@@ -402,7 +417,7 @@ async fn dir_reclaim_a_removal_racing_a_reclaim_leaves_one_winner() {
     let standin = PlusStandIn::start();
     let (plus, dir, old) = reserved_host(&standin, "race-reclaim").await;
     let r = plus.dir_reserve(&SLOT).await.unwrap().expect("reserved");
-    let proof = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(b"first")).await;
+    let proof = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(&b"first"[..])).await;
     reclaim(&plus, b"first", &proof).await.unwrap();
     standin.remove_endpoint(old);
     assert!(!standin.slot_tombstoned(SLOT));
@@ -415,7 +430,7 @@ async fn dir_reclaim_a_lost_reclaim_answer_goes_on_as_ordinary_ownership() {
     let standin = PlusStandIn::start();
     let (plus, dir, _) = reserved_host(&standin, "lost").await;
     let r = plus.dir_reserve(&SLOT).await.unwrap().expect("reserved");
-    let proof = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(b"taken")).await;
+    let proof = proof_by(&plus, &key(), ReclaimOp::Put, &r.nonce, Some(&b"taken"[..])).await;
     standin.lose_next_answer("/v1/dir/put");
     assert!(
         reclaim(&plus, b"taken", &proof).await.is_err(),

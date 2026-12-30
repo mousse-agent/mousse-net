@@ -142,7 +142,7 @@ fn dir_reclaim_every_bound_field_must_match() {
     );
     assert_eq!(
         refused(Expected {
-            ciphertext: Some(b"other contents"),
+            ciphertext: Some(&b"other contents"[..]),
             ..expect_put()
         }),
         ReclaimError::Content

@@ -388,7 +388,7 @@ impl HostMail {
                     &slot,
                     1,
                     &sealed,
-                    reclaimable(public.as_ref(), Some(&proof)),
+                    reclaimable(public.as_ref(), Some(proof.as_slice())),
                 )
                 .await?;
                 reclaimed = true;

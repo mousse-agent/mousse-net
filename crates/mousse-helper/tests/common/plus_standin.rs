@@ -1824,7 +1824,7 @@ impl State {
                     endpoint: &ep,
                     op: ReclaimOp::Put,
                     nonce: &r.nonce,
-                    ciphertext: Some(&ciphertext),
+                    ciphertext: Some(ciphertext.as_slice()),
                 };
                 Reclaim::verify(proof, &key, &expected).map_err(|_| fail("forbidden"))?;
                 s.reserved.remove(&slot_id);
