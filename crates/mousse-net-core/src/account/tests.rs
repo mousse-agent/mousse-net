@@ -444,21 +444,21 @@ fn a_list_of_any_size_verifies_with_no_member_cap() {
     let got = verify_list_for_account(&bytes, &pin, ACCOUNT, None, UnixTime(T + 60), SKEW).unwrap();
     assert_eq!(got.members.len(), 151);
 
-    // One forged member among them still refuses the whole list.
+    // One forged member among them (its own statement, another key's
+    // signature) still refuses the whole list.
     let mut forged = many;
-    let mut statement = forged[75].member.statement().clone();
-    statement.issued_at = UnixTime(T + 1);
+    let statement = forged[75].member.statement().clone();
+    let record = statement.to_cbor();
     let other = Device::new(0x20, ACCOUNT, 0xf0, AccountKind::Computer);
-    forged[75].member = SignedMember::sign(
-        MemberStatement {
-            identity: other.identity.public_key(),
-            ..statement
-        },
-        &other.identity,
-    )
-    .unwrap();
+    forged[75].member = SignedMember {
+        envelope: envelope(&record, &other.identity.sign_raw(&record)),
+        statement,
+    };
     let bytes = list(&key, forged, (1, 2)).sign(&key);
-    assert!(check(&bytes, &pin, &c.me(), None).is_err());
+    assert!(matches!(
+        check(&bytes, &pin, &c.me(), None),
+        Err(ListError::Member(75, AccountError::BadSignature(_)))
+    ));
 }
 
 #[test]
