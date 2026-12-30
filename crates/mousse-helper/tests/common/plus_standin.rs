@@ -429,6 +429,9 @@ struct State {
     // Hooks.
     fail_next: HashMap<String, Fail>,
     lose_next: HashSet<String>,
+    /// Paths whose next answers (this many) are lost after the request is
+    /// carried out.
+    lose_count: HashMap<String, usize>,
     /// Lose the next link poll answer that says approved.
     lose_next_approved: bool,
     counts: HashMap<String, usize>,
@@ -640,6 +643,7 @@ impl State {
             message_states: HashMap::new(),
             fail_next: HashMap::new(),
             lose_next: HashSet::new(),
+            lose_count: HashMap::new(),
             lose_next_approved: false,
             counts: HashMap::new(),
             request_times: HashMap::new(),
@@ -838,6 +842,10 @@ impl State {
             return (Err(f), false);
         }
         let mut lose = self.lose_next.remove(&req.path);
+        if let Some(n) = self.lose_count.get_mut(&req.path).filter(|n| **n > 0) {
+            *n -= 1;
+            lose = true;
+        }
         let mut answer = self.route(req);
         if req.path == "/v1/link/poll" {
             let state = answer.as_ref().ok().and_then(|b| match decode(b) {
@@ -3237,6 +3245,20 @@ impl PlusStandIn {
                 retry_header: header,
             },
         );
+    }
+
+    /// Carry out the next `n` requests to `path` fully, then close each
+    /// connection without answering.
+    pub fn lose_next_answers(&self, path: &str, n: usize) {
+        self.s().lose_count.insert(path.into(), n);
+    }
+
+    /// A live slot's owner, version and ciphertext.
+    pub fn slot_row(&self, slot: [u8; 32]) -> Option<([u8; 16], u64, Vec<u8>)> {
+        self.s()
+            .slots
+            .get(&slot)
+            .map(|x| (x.owner, x.version, x.ciphertext.clone()))
     }
 
     /// Process the next request to `path` fully, then close the connection
