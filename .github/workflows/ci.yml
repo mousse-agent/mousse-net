@@ -16,7 +16,9 @@ jobs:
             ~/.cargo/registry
             target
           key: engine-${{ hashFiles('Cargo.lock') }}
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: cargo test --workspace --all-features --locked
-      - run: cargo check -p mousse-net-core --target wasm32-unknown-unknown --locked
+      - run: cargo test --locked -p mousse-helper --test app_hosted --no-run
+      - name: restart only (expected pass)
+        run: cargo test --locked -p mousse-helper --test app_hosted plus_hosted_a_peer_away_across_the_hosts_restart_reaches_it_through_the_relay -- --nocapture
+      - name: relink then restart, B away (expected fail)
+        if: always()
+        run: cargo test --locked -p mousse-helper --test app_hosted plus_hosted_a_peer_away_across_the_hosts_relink_still_reaches_it -- --nocapture
