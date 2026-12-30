@@ -154,6 +154,11 @@ fn pair_and_allow(host: &mut App, peer: &mut App, destinations: &[String]) -> u6
 }
 
 fn dial_up(from: &mut App, to: &str) -> Value {
+    dial_up_or(from, to, String::new)
+}
+
+/// [`dial_up`], with `report` added to the failure.
+fn dial_up_or(from: &mut App, to: &str, report: impl Fn() -> String) -> Value {
     let start = Instant::now();
     loop {
         let reply = from.request("dial", json!({"identity": to}));
@@ -162,7 +167,11 @@ fn dial_up(from: &mut App, to: &str) -> Value {
         }
         // Each try waits out the local routes first; a busy machine needs
         // several, and a slot is read at most every PLUS_SLOT_READ_SECS.
-        assert!(start.elapsed() < WAIT * 3, "dial never worked: {reply}");
+        assert!(
+            start.elapsed() < WAIT * 3,
+            "dial never worked: {reply}\n{}",
+            report()
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -696,7 +705,49 @@ fn plus_hosted_a_new_link_gets_its_own_handle_blocks_and_mailbox() {
     // A moves to a port B does not know: only the new hosted handle
     // reaches it (the old one released what it held and ended).
     a.kill();
-    let _a = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
-    let up = dial_up(&mut b, &host);
+    let a2 = app(&a_end, "hostA", &fleet.plus.url(), false, &[]);
+    let up = dial_up_or(&mut b, &host, || storm_report(&fleet, &a2));
     assert_eq!(up["route"]["kind"], "relay", "{up}");
+    // The account round never spins: relinking and restarting cost a few
+    // dozen device list requests, not thousands.
+    let devices = fleet.plus.request_count("/v1/account/devices");
+    assert!(
+        devices < DEVICES_REQUESTS_MAX,
+        "{devices} device list requests\n{}",
+        storm_report(&fleet, &a2)
+    );
+}
+
+/// Far above the few dozen device list requests a relink and a restart
+/// take, far below a spinning account round.
+const DEVICES_REQUESTS_MAX: usize = 1_000;
+
+/// What a failure needs to explain an account round that spun: the device
+/// list requests by API minor, and the restarted helper's account lines,
+/// without anything that looks like a credential.
+fn storm_report(fleet: &Fleet, a: &App) -> String {
+    let minors = fleet.plus.request_minors("/v1/account/devices");
+    let at = |m: u64| minors.iter().filter(|x| **x == m).count();
+    let lines: Vec<String> = a
+        .err()
+        .lines()
+        .filter(|l| {
+            let lo = l.to_ascii_lowercase();
+            (lo.contains("account") || lo.contains("plus") || lo.contains("list"))
+                && !["token", "bearer", "secret", "key="]
+                    .iter()
+                    .any(|w| lo.contains(w))
+        })
+        .take(60)
+        .map(str::to_owned)
+        .collect();
+    format!(
+        "devices requests: {} (1.1: {}, 1.2: {}); member: {}; dir/get: {}\nhostA account lines:\n{}",
+        minors.len(),
+        at(1),
+        at(2),
+        fleet.plus.request_count("/v1/account/member"),
+        fleet.plus.request_count("/v1/dir/get"),
+        lines.join("\n")
+    )
 }
