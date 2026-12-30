@@ -1,6 +1,8 @@
 //! The account trust routes (`docs/account-trust-design.md` §4.4 and §16),
-//! at API minor 1. The bytes they carry are checked by `mousse_net_core::account`;
-//! this module only moves them.
+//! at API minor 1, except the list routes (`account/member` and
+//! `account/devices`), sent at minor 2 ([`ACCOUNT_LIST_MINOR`]) with one
+//! fallback to 1.1 for a Plus that does not serve it. The bytes they carry
+//! are checked by `mousse_net_core::account`; this module only moves them.
 
 use std::time::Duration;
 
@@ -12,6 +14,13 @@ use crate::proto;
 
 /// The API minor that serves account trust.
 pub const ACCOUNT_MINOR: u32 = 1;
+
+/// The API minor of the list routes (`account/member`, `account/devices`):
+/// 2 means this build's list verifier has no member cap, so Plus may let
+/// the account grow past 64 members once every member's latest devices
+/// request says so. A Plus that answers `version` gets the same request
+/// once more at [`ACCOUNT_MINOR`], and every later one for that link.
+pub const ACCOUNT_LIST_MINOR: u32 = 2;
 
 /// The longest wait a device list request may ask for (§4.4).
 pub const DEVICES_WAIT_MAX_SECS: u64 = 50;
@@ -86,16 +95,52 @@ impl Plus {
         envelope: &[u8],
     ) -> Result<(), Failure> {
         let body = proto::member_request(&request_id, envelope);
-        self.bearer_bound(
-            "/v1/account/member",
-            Some(&body),
-            ACCOUNT_MINOR,
-            Duration::ZERO,
-            bound,
-            Replay::Safe,
-        )
-        .await?;
+        self.list_route("/v1/account/member", &body, Duration::ZERO, bound)
+            .await?;
         Ok(())
+    }
+
+    /// A list route at [`ACCOUNT_LIST_MINOR`], or at [`ACCOUNT_MINOR`] once
+    /// this link's Plus refused that with `version`: then this request is
+    /// sent once more at 1.1, and so is every later one for the link. Any
+    /// other answer, error or not, is final.
+    async fn list_route(
+        &self,
+        path: &str,
+        body: &[u8],
+        extra: Duration,
+        bound: Option<([u8; 16], Gate<'_>)>,
+    ) -> Result<crate::proto::Answer, Failure> {
+        use std::sync::atomic::Ordering;
+        let gen = self.link_generation();
+        let refused = |g: Option<u64>| {
+            g.is_some_and(|g| self.list_minor_refused.load(Ordering::SeqCst) == g + 1)
+        };
+        if refused(gen) {
+            return self
+                .bearer_bound(path, Some(body), ACCOUNT_MINOR, extra, bound, Replay::Safe)
+                .await;
+        }
+        match self
+            .bearer_bound(
+                path,
+                Some(body),
+                ACCOUNT_LIST_MINOR,
+                extra,
+                bound,
+                Replay::Safe,
+            )
+            .await
+        {
+            Err(Failure::Plus(e)) if e.code == "version" => {
+                if let Some(g) = gen {
+                    self.list_minor_refused.store(g + 1, Ordering::SeqCst);
+                }
+                self.bearer_bound(path, Some(body), ACCOUNT_MINOR, extra, bound, Replay::Safe)
+                    .await
+            }
+            other => other,
+        }
     }
 
     /// `POST /v1/account/devices`: the account's signed device list. With
@@ -131,13 +176,11 @@ impl Plus {
         let wait = wait_secs.min(DEVICES_WAIT_MAX_SECS);
         let body = proto::devices_request(known, wait);
         let answer = self
-            .bearer_bound(
+            .list_route(
                 "/v1/account/devices",
-                Some(&body),
-                ACCOUNT_MINOR,
+                &body,
                 Duration::from_secs(wait),
                 bound,
-                Replay::Safe,
             )
             .await?;
         Ok(answer.bytes(1)?)
