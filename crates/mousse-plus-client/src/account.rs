@@ -177,14 +177,14 @@ impl Plus {
         challenge: &[u8; 32],
     ) -> Result<(Vec<u8>, Option<Vec<u8>>), Failure> {
         let body = proto::fresh_devices_request(challenge);
+        // At the list minor like every devices request, so a fresh fetch
+        // never records this endpoint at 1.1 with Plus's member gate.
         let answer = self
-            .bearer_bound(
+            .list_route(
                 "/v1/account/devices",
-                Some(&body),
-                ACCOUNT_MINOR,
+                &body,
                 Duration::ZERO,
                 Some((endpoint, still)),
-                Replay::Safe,
             )
             .await?;
         let proof = answer.bytes(proto::DEVICES_FRESH_ANSWER_KEY).ok();
