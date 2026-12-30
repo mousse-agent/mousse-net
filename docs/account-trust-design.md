@@ -149,7 +149,7 @@ issuer key.
 | 5 | sequence (uint ≥ 1; 0 is malformed): per account, +1 on every member change |
 | 6 | issued at |
 | 7 | not after: above issued at, and at most `ACCOUNT_LIST_MAX_LIFETIME` = 86 400 s (24 h, fixed: the owner's offline limit) after it |
-| 8 | members: array of 0 to `ACCOUNT_MEMBERS_MAX` = 64 (fixed) maps `{1: member statement envelope (bytes), 2: platform (text, 1–64 bytes)}`, ordered by endpoint id (bytewise, ascending), no endpoint id or identity key twice |
+| 8 | members: array of any number of maps `{1: member statement envelope (bytes), 2: platform (text, 1–64 bytes)}`, ordered by endpoint id (bytewise, ascending), no endpoint id or identity key twice |
 
 - A member is a linked endpoint of this account that has posted a
   statement; the envelope is the stored one, byte for byte. Unlinked

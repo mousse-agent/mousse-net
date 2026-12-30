@@ -425,15 +425,40 @@ fn members_must_be_signed_ordered_unique_and_on_this_account() {
         check(&l.sign(&key), &pin, &c.me(), None),
         Err(ListError::Member(_, AccountError::BadPlatform))
     ));
+}
 
-    let many: Vec<ListMember> = (0..=ACCOUNT_MEMBERS_MAX as u8)
-        .map(|i| Device::new(0x80 + i, ACCOUNT, i, AccountKind::ClientApp).listed())
+#[test]
+fn a_list_of_any_size_verifies_with_no_member_cap() {
+    // Well above the 64 members a list once allowed; every member's
+    // signature is still checked.
+    let key = soft(0x70);
+    let pin = pin_of(&key);
+    let c = computer();
+    let mut many: Vec<ListMember> = (0..150u8)
+        .map(|i| Device::new(0x60 + i, ACCOUNT, 0x10 + i, AccountKind::Computer).listed())
         .collect();
-    let l = list(&key, many, (1, 1));
-    assert_eq!(
-        check(&l.sign(&key), &pin, &c.me(), None),
-        Err(ListError::TooMany)
-    );
+    many.push(c.listed());
+    let bytes = list(&key, many.clone(), (1, 1)).sign(&key);
+    let got = check(&bytes, &pin, &c.me(), None).unwrap();
+    assert_eq!(got.members.len(), 151);
+    let got = verify_list_for_account(&bytes, &pin, ACCOUNT, None, UnixTime(T + 60), SKEW).unwrap();
+    assert_eq!(got.members.len(), 151);
+
+    // One forged member among them (its own statement, another key's
+    // signature) still refuses the whole list.
+    let mut forged = many;
+    let statement = forged[75].member.statement().clone();
+    let record = statement.to_cbor();
+    let other = Device::new(0x20, ACCOUNT, 0xf0, AccountKind::Computer);
+    forged[75].member = SignedMember {
+        envelope: envelope(&record, &other.identity.sign_raw(&record)),
+        statement,
+    };
+    let bytes = list(&key, forged, (1, 2)).sign(&key);
+    assert!(matches!(
+        check(&bytes, &pin, &c.me(), None),
+        Err(ListError::Member(_, AccountError::BadSignature(_)))
+    ));
 }
 
 #[test]
